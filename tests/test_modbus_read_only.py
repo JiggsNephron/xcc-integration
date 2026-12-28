@@ -110,7 +110,8 @@ def env(monkeypatch):
 
     module("homeassistant.core", SupportsResponse=Response, HomeAssistant=object)
     module("homeassistant.exceptions", HomeAssistantError=HAError,
-           ServiceValidationError=HAError, ConfigEntryNotReady=HAError)
+           ServiceValidationError=HAError, ConfigEntryNotReady=HAError,
+           ConfigEntryAuthFailed=type("ConfigEntryAuthFailed", (HAError,), {}))
     module("homeassistant.helpers.config_validation", string=str, boolean=bool,
            config_entry_only_config_schema=lambda domain: Mock())
     module("homeassistant.helpers.service", async_register_admin_service=register)
@@ -395,7 +396,9 @@ async def test_options_flow_defaults_bounds_and_preserves_other_options(env):
         env.monkeypatch.setattr(const, name, value, raising=False)
     flow = env.load("config_flow")
     env.entry.options = {"unrelated_option": True}
-    handler = flow.XCCOptionsFlowHandler(env.entry)
+    handler = flow.XCCOptionsFlowHandler()
+    handler.config_entry = env.entry
+    handler.hass = env.hass
     form = await handler.async_step_init()
     validated = form["data_schema"]({})
     assert validated["modbus_enabled"] is False
@@ -407,6 +410,23 @@ async def test_options_flow_defaults_bounds_and_preserves_other_options(env):
     assert result["data"] == {
         "unrelated_option": True, "modbus_enabled": True, "modbus_scan_interval": 30,
     }
+
+
+def test_parent_lookup_is_config_entry_scoped_on_new_ha(env):
+    lookup = Mock(return_value=types.SimpleNamespace(id="parent-controller"))
+    legacy = Mock(side_effect=AssertionError("Deprecated global lookup used"))
+    env.make_module(
+        "homeassistant.helpers.device_registry",
+        async_get=lambda hass: types.SimpleNamespace(
+            async_get_device_by_identifier=lookup, async_get_device=legacy,
+        ),
+    )
+    sensors = env.load("modbus_sensor")
+    for description in sensors.SENSORS:
+        sensor = sensors.XCCModbusSensor(env.coord, description)
+        assert sensor._attr_device_info["via_device_id"] == "parent-controller"
+    lookup.assert_called_with(("xcc", env.coord.host), env.entry.entry_id)
+    legacy.assert_not_called()
 
 
 @pytest.mark.parametrize("scale", [0, -1, float("nan"), float("inf")])

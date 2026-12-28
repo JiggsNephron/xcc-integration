@@ -14,6 +14,8 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import XCCDataUpdateCoordinator
+from .entity import async_add_discovered
+from .entity_helpers import is_undocumented_switch
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,36 +25,23 @@ async def async_setup_entry(
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up XCC switch entities from a config entry."""
+    """Set up XCC switch entities, now and as later polls bring new pages."""
     coordinator: XCCDataUpdateCoordinator = hass.data[DOMAIN][config_entry.entry_id]
 
-    # NEVER call async_config_entry_first_refresh() here — __init__ already ran it
-    # before forwarding platforms. A second refresh re-fetches every page and, if it
-    # races the per-page timeout (e.g. slow FVESOC1.XML), raises ConfigEntryNotReady
-    # from within this forwarded platform, leaving switch entities unregistered
-    # (stuck "unavailable"). Read the already-loaded coordinator.data directly.
+    def candidates() -> dict[str, dict[str, Any]]:
+        # coordinator.entities holds the resolved type (a _BOOL_i register
+        # without a descriptor is a switch); the entities list holds the data
+        # the switch is built from.
+        switches = coordinator.get_entities_by_type("switch")
+        return {
+            entity_data["entity_id"]: entity_data
+            for entity_data in coordinator.data.get("entities", [])
+            if entity_data["entity_id"] in switches
+        }
 
-    # Create switch entities using the coordinator's resolved type map.
-    # get_entities_by_type("switch") reads from coordinator.entities which has
-    # types correctly resolved from NAME attributes (e.g. _BOOL_i → switch),
-    # unlike get_entity_type() which only checks descriptor configs.
-    switches = []
-
-    # Build a lookup from entity_id → full entity_data (for name, page, device, etc.)
-    entity_data_by_id = {e["entity_id"]: e for e in coordinator.data.get("entities", [])}
-
-    for entity_id, entity_meta in coordinator.get_entities_by_type("switch").items():
-        entity_data = entity_data_by_id.get(entity_id)
-        if entity_data is None:
-            _LOGGER.debug("Switch entity %s has no matching entity_data, skipping", entity_id)
-            continue
-        switch = XCCSwitch(coordinator, entity_data)
-        switches.append(switch)
-        _LOGGER.debug("✅ Switch: %s | ID:%s", switch.name, entity_id)
-
-    if switches:
-        async_add_entities(switches)
-        _LOGGER.info("Added %d XCC switch entities", len(switches))
+    async_add_discovered(
+        coordinator, config_entry, async_add_entities, candidates, XCCSwitch
+    )
 
 
 class XCCSwitch(CoordinatorEntity[XCCDataUpdateCoordinator], SwitchEntity):
@@ -85,6 +74,9 @@ class XCCSwitch(CoordinatorEntity[XCCDataUpdateCoordinator], SwitchEntity):
 
         self._attr_unique_id = f"{coordinator.ip_address}_{base_entity_id}"
         self.entity_id = f"switch.{base_entity_id}"
+        self._attr_entity_registry_enabled_default = not is_undocumented_switch(
+            coordinator.entities.get(base_entity_id)
+        )
 
         # Set friendly name using coordinator's language-aware method
         friendly_name = coordinator._get_friendly_name(self._entity_config, self._prop)
@@ -151,7 +143,7 @@ class XCCSwitch(CoordinatorEntity[XCCDataUpdateCoordinator], SwitchEntity):
                     except (ValueError, TypeError):
                         return None
 
-        _LOGGER.warning("No data found for switch entity %s in coordinator", entity_id)
+        _LOGGER.debug("No data found for switch entity %s in coordinator", entity_id)
         return None
 
     async def async_turn_on(self, **kwargs: Any) -> None:

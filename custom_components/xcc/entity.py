@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityDescription
@@ -13,9 +17,58 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, LANGUAGE_ENGLISH
 from .coordinator import XCCDataUpdateCoordinator
-from .entity_helpers import format_entity_id_suffix
+from .entity_helpers import (
+    circuit_page_name,
+    format_entity_id_suffix,
+    qualify_circuit_name,
+)
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def async_add_discovered(
+    coordinator: XCCDataUpdateCoordinator,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+    candidates: Callable[[], dict[str, dict[str, Any]]],
+    build: Callable[[XCCDataUpdateCoordinator, dict[str, Any]], Entity],
+) -> None:
+    """Add a platform's entities now, and the new ones after every later poll.
+
+    ``candidates`` maps the ``xcc_*`` id of each entity the platform owns to
+    the data its class is built from. A page the controller did not answer
+    during setup brings its entities with the first poll that reads it; before
+    2.1 they were missing until the entry was reloaded.
+    """
+    added: set[str] = set()
+
+    @callback
+    def add_new() -> None:
+        if not coordinator.data:
+            return
+        new = []
+        for entity_id, entity_data in candidates().items():
+            if entity_id in added:
+                continue
+            try:
+                new.append(build(coordinator, entity_data))
+                added.add(entity_id)
+            except Exception:  # one bad entity must not cost the platform
+                _LOGGER.exception("Cannot create XCC entity %s", entity_id)
+        if new:
+            async_add_entities(new)
+            _LOGGER.debug("Added %d XCC %s entities", len(new), build.__name__)
+
+    add_new()
+    entry.async_on_unload(coordinator.async_add_listener(add_new))
+
+
+def is_writable_of_type(
+    coordinator: XCCDataUpdateCoordinator, entity_data: dict[str, Any], entity_type: str
+) -> bool:
+    """True when the descriptor makes ``entity_data`` a writable ``entity_type``."""
+    prop = entity_data.get("prop", "").upper()
+    return coordinator.get_entity_type(prop) == entity_type and coordinator.is_writable(prop)
 
 
 class XCCEntity(CoordinatorEntity[XCCDataUpdateCoordinator]):
@@ -167,6 +220,12 @@ class XCCEntity(CoordinatorEntity[XCCDataUpdateCoordinator]):
                 selected_name = self.entity_id_suffix
                 source = "entity_id"
 
+        selected_name = qualify_circuit_name(
+            selected_name,
+            field_name,
+            circuit_page_name(getattr(self.coordinator, "entities", {}), field_name),
+        )
+
         # Consolidated entity name selection log with attributes
         _LOGGER.debug(
             "🏷️ NAME: %s -> '%s' | Lang:%s | Source:%s | Translations:%s | Attrs:%s",
@@ -185,8 +244,6 @@ class XCCEntity(CoordinatorEntity[XCCDataUpdateCoordinator]):
         # xcc_* form before any consumer reads self.entity_id.
         self._migrate_legacy_entity_id()
 
-        # Force update entity name in registry if it has changed
-        await self._update_entity_registry_name()
 
     def _migrate_legacy_entity_id(self) -> None:
         """Rename registry entity_id to the canonical xcc_* form if needed.
@@ -239,28 +296,6 @@ class XCCEntity(CoordinatorEntity[XCCDataUpdateCoordinator]):
             _LOGGER.warning(
                 "Failed to migrate entity_id for %s: %s", self.entity_id, e
             )
-
-    async def _update_entity_registry_name(self) -> None:
-        """Update entity name in the entity registry if needed."""
-        try:
-            registry = er.async_get(self.hass)
-            entity_entry = registry.async_get(self.entity_id)
-
-            if entity_entry:
-                config = self._entity_data.get("descriptor_config", {})
-                legacy_names = config.get("legacy_generated_names", [])
-                # Old versions wrote generated names into HA's user-name field.
-                # Clear only recognisable old generated names; never overwrite
-                # an unrelated user customisation with the controller's name.
-                if config.get("configured_name"):
-                    if entity_entry.name and entity_entry.name in legacy_names:
-                        registry.async_update_entity(self.entity_id, name=None)
-                    return
-            else:
-                _LOGGER.debug("Entity not found in registry: %s", self.entity_id)
-
-        except Exception as e:
-            _LOGGER.warning("Failed to update entity registry name for %s: %s", self.entity_id, e)
 
     @property
     def available(self) -> bool:
@@ -440,7 +475,7 @@ class XCCEntity(CoordinatorEntity[XCCDataUpdateCoordinator]):
                             value_display,
                         )
                     return state_value
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "No entity data found for suffix '%s' in type '%s'",
                     self.entity_id_suffix,
                     entity_type_plural,
@@ -453,7 +488,7 @@ class XCCEntity(CoordinatorEntity[XCCDataUpdateCoordinator]):
                         list(type_data.keys())[:10],
                     )
             else:
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "Entity type '%s' not found in coordinator data", entity_type_plural
                 )
                 _LOGGER.debug(
@@ -461,9 +496,9 @@ class XCCEntity(CoordinatorEntity[XCCDataUpdateCoordinator]):
                     list(self.coordinator.data.keys()),
                 )
         else:
-            _LOGGER.warning("No coordinator data available")
+            _LOGGER.debug("No coordinator data available")
 
-        _LOGGER.warning("❌ ENTITY VALUE: %s = None (no data found)", self.entity_id)
+        _LOGGER.debug("❌ ENTITY VALUE: %s = None (no data found)", self.entity_id)
         return None
 
     def _convert_value_for_ha(self, value: Any) -> Any:
@@ -503,14 +538,6 @@ class XCCEntity(CoordinatorEntity[XCCDataUpdateCoordinator]):
     def _get_state_class(self) -> str | None:
         """Get state class for the entity."""
         return self._attributes.get("state_class")
-
-    async def async_set_xcc_value(self, value: Any) -> bool:
-        """Set value on XCC controller."""
-        success = await self.coordinator.async_set_value(self.entity_id_suffix, value)
-        if success:
-            # Request immediate update
-            await self.coordinator.async_request_refresh()
-        return success
 
 
 

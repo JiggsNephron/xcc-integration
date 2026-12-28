@@ -20,7 +20,8 @@ def clock_control(metadata):
         return False
     return bool(_SCHEDULE.fullmatch(prop) or (
         config.get("time_control", False) and not duration_prop(prop)
-        and (prop == "TSC-CAS" or re.fullmatch(r"TUVTPS-DAY[1-7][01]-ONTIME", prop))))
+        and (prop == "TSC-CAS" or re.fullmatch(r"TUVTPS-DAY[1-7][01]-ONTIME", prop)
+             or config.get("entity_type") == "time")))
 
 
 def clock_value(value):

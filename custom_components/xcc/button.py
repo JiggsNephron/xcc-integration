@@ -12,7 +12,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
 from .coordinator import XCCDataUpdateCoordinator
-from .entity import XCCEntity
+from .entity import XCCEntity, async_add_discovered
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -22,66 +22,19 @@ async def async_setup_entry(
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up XCC button entities from a config entry."""
+    """Set up XCC button entities, now and as later polls bring new pages."""
     coordinator: XCCDataUpdateCoordinator = hass.data[DOMAIN][config_entry.entry_id]
 
-    _LOGGER.debug("🚀 Setting up XCC button platform")
-    
-    # Create button entities immediately if data is available
-    def _create_button_entities():
-        """Create button entities from coordinator data."""
-        if not coordinator.data:
-            _LOGGER.debug("No coordinator data available yet")
-            return []
-        
-        buttons_data = coordinator.data.get("buttons", {})
-        _LOGGER.debug("📊 Found %d button entities in coordinator data", len(buttons_data))
-        
-        if not buttons_data:
-            _LOGGER.warning("❌ No button data in coordinator - check entity processing")
-            return []
-        
-        buttons = []
-        for entity_key, entity_data in buttons_data.items():
-            try:
-                prop = entity_data.get("prop", "").upper()
-                entity_type = coordinator.get_entity_type(prop)
+    def candidates() -> dict[str, dict[str, Any]]:
+        return {
+            entity_id: entity_data
+            for entity_id, entity_data in coordinator.data.get("buttons", {}).items()
+            if coordinator.get_entity_type(entity_data.get("prop", "").upper()) == "button"
+        }
 
-                if entity_type == "button":
-                    button = XCCButton(coordinator, entity_data)
-                    buttons.append(button)
-                    if prop == "MAIN-PRIORIZATORSPOTREBY-PRITUV-SANITACE":
-                        config = coordinator.get_entity_config(prop)
-                        if any(str(action.get("value")) == "0" for action in config.get("button_actions", [])):
-                            buttons.append(XCCSanitationStop(coordinator, entity_data))
-                    _LOGGER.debug("✅ Button: %s | Action:%s", button.name, entity_data.get("value", "N/A"))
-                else:
-                    _LOGGER.debug("Skipping %s: type=%s", prop, entity_type)
-            except Exception as e:
-                _LOGGER.error("❌ Error creating button entity for %s: %s", entity_key, e)
-        
-        return buttons
-    
-    # Try to create entities immediately
-    buttons = _create_button_entities()
-    
-    if buttons:
-        async_add_entities(buttons)
-        _LOGGER.info("✅ Successfully added %d XCC button entities", len(buttons))
-    else:
-        _LOGGER.warning("⚠️  No button entities created yet - will retry when data becomes available")
-        
-        # Set up listener for future coordinator updates
-        def _on_coordinator_update():
-            """Handle coordinator data updates."""
-            new_buttons = _create_button_entities()
-            if new_buttons:
-                async_add_entities(new_buttons)
-                _LOGGER.info("✅ Added %d XCC button entities after coordinator update", len(new_buttons))
-        
-        # Register the update listener
-        coordinator.async_add_listener(_on_coordinator_update)
-        _LOGGER.debug("📡 Registered listener for future coordinator updates")
+    async_add_discovered(
+        coordinator, config_entry, async_add_entities, candidates, XCCButton
+    )
 
 
 class XCCButton(XCCEntity, ButtonEntity):
@@ -99,13 +52,18 @@ class XCCButton(XCCEntity, ButtonEntity):
         # Store entity_data for button-specific functionality
         self._entity_data = entity_data
 
+        # Explicit, like every other platform: otherwise HA slugs the device
+        # and feature names into the entity_id.
+        self.entity_id = f"button.{entity_id}"
+
         # Button-specific attributes
         self._attr_entity_category = None  # Buttons are typically configuration entities
 
-        # Get button action value if specified
-        self._button_value = coordinator.get_entity_config(entity_data.get("prop", "")).get(
-            "button_value", entity_data.get("value")
-        )
+        # What a press writes: the value of the descriptor's <button> element.
+        # Taken from this entity's own descriptor entry: several buttons can
+        # share one prop.
+        meta = coordinator.get_entity_data(entity_id) or {}
+        self._button_value = (meta.get("descriptor_config") or {}).get("value")
         
         _LOGGER.debug(
             "🔘 Button entity created: %s | Value: %s",
@@ -122,7 +80,9 @@ class XCCButton(XCCEntity, ButtonEntity):
             # Use the button value if specified, otherwise use a default action value
             value = self._button_value if self._button_value is not None else "1"
             
-            success = await self.coordinator.async_set_value(prop, value)
+            success = await self.coordinator.async_set_entity_value(
+                self._entity_data["entity_id"], value
+            )
             
             if success:
                 _LOGGER.debug("✅ Button action successful: %s = %s", prop, value)
@@ -191,18 +151,3 @@ class XCCButton(XCCEntity, ButtonEntity):
                 return "mdi:cog"  # System
         else:
             return "mdi:gesture-tap-button"  # Generic button
-
-
-class XCCSanitationStop(XCCButton):
-    """A separate Stop action on the same register, preserving the Run ID."""
-
-    def __init__(self, coordinator, entity_data):
-        super().__init__(coordinator, entity_data)
-        self.entity_id = f"button.{self.entity_id_suffix}_stop"
-        self._attr_unique_id += "_stop"
-        self._attr_name = "Stop DHW sanitation"
-        self._button_value = "0"
-
-    @property
-    def icon(self):
-        return "mdi:stop-circle-outline"

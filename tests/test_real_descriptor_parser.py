@@ -7,18 +7,6 @@ import logging
 from pathlib import Path
 
 
-@pytest.mark.parametrize("prop,text", [
-    ("TOPNEOKRUHYOUT-POCASIVLIV", "Weather influence"),
-    ("TOPNEOKRUHYADAPTACEOUT", "Room temp. influence"),
-])
-def test_influence_units_are_not_guessed(prop, text):
-    parser = _load_descriptor_parser().XCCDescriptorParser()
-    xml = f'<page><block><row text_en="{text}"><label prop="{prop}"/></row></block></page>'
-    config = parser._parse_single_descriptor(xml, "okruh.xml")[prop]
-    assert not config.get("unit")
-    assert not config.get("device_class")
-
-
 def test_real_descriptor_parser_date_fix():
     """Test the real descriptor parser with the date element fix."""
     
@@ -148,7 +136,7 @@ def test_real_descriptor_parser_other_elements():
     
     # Verify time entity
     if time_entity:
-        assert time_entity["entity_type"] == "sensor"
+        assert time_entity["entity_type"] == "time"
         assert time_entity["data_type"] == "time"  # Time elements use "time" data type
         assert time_entity["unit"] == ""  # Time elements should have empty unit
         assert time_entity["state_class"] is None

@@ -64,7 +64,7 @@ def test_coordinator_applies_logical_owner_to_device_info():
                and node.name == "XCCDataUpdateCoordinator")
     method = next(node for node in cls.body if isinstance(node, ast.FunctionDef)
                   and node.name == "get_device_info_for_entity")
-    namespace = {"Any": object, "entity_device_key": helpers.entity_device_key}
+    namespace = {"Any": object, "entity_device_key": helpers.entity_device_key, "MAIN_DEVICE": "__controller__"}
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
     controller = {"identifiers": {("xcc", "192.0.2.1")}}
     spot = {"identifiers": {("xcc", "192.0.2.1_SPOT")}}

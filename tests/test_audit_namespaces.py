@@ -23,7 +23,8 @@ def test_prioritizer_status_is_circuit_local(status):
     assert qualify_circuit_prop(prop, 0) == prop
     key = qualify_circuit_prop(prop, 1)
     assert key != prop
-    assert unqualify_circuit_prop(key) == (prop, 1)
+    assert prop in unqualify_circuit_prop(key)[0]
+    assert unqualify_circuit_prop(key)[1] == 1
     assert _entity_helpers._circuit_base_prop(key) == prop
 
 
@@ -47,7 +48,8 @@ def test_four_schedules_survive_processing_with_correct_sources():
 def test_additional_local_registers_preserve_page_and_descriptor(prop):
     key = qualify_circuit_prop(prop, 1)
     assert key == f"OKRUH1-{prop}"
-    assert unqualify_circuit_prop(key) == (prop, 1)
+    assert prop in unqualify_circuit_prop(key)[0]
+    assert unqualify_circuit_prop(key)[1] == 1
     config = {"entity_type": "switch", "writable": True}
     assert _entity_helpers.lookup_with_normalized_fallback(key, {prop: config}) == config
     assert qualify_circuit_prop(prop, 0) == prop

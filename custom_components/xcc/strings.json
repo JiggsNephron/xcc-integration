@@ -10,7 +10,6 @@
           "password": "Password",
           "scan_interval": "Scan Interval (seconds)",
           "language": "Language",
-          "entity_type": "Entity Type",
           "regenerate_entity_ids": "Regenerate entity IDs (discard existing)",
           "modbus_enabled": "Enable read-only Modbus telemetry",
           "modbus_scan_interval": "Modbus polling interval (seconds)"
@@ -20,9 +19,23 @@
           "username": "Username for XCC controller (default: xcc)",
           "password": "Password for XCC controller (default: xcc)",
           "scan_interval": "How often to update data from the controller in seconds (10-3600, default: 120)",
-          "language": "Language used for entity names and selectable options",
-          "entity_type": "Choose how entities are created: MQTT (via MQTT broker) or Integration (direct Home Assistant entities)",
+          "language": "Language of entity names and of select options: English or Czech. It can be changed later under Configure.",
           "regenerate_entity_ids": "Leave unchecked to keep any existing entity IDs and their recorder history when re-adding the integration. Tick only to rewrite legacy IP-based entity IDs (e.g. sensor.stav_jednotky_192_168_0_50_*) to the canonical xcc_* form — this will reset history for renamed entities."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Sign in to the XCC controller again",
+        "description": "The controller at {ip_address} refused the stored username or password.",
+        "data": {
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "pages": {
+        "title": "Pages to read",
+        "description": "The controller's menu. Pages it reports in use are ticked. Each ticked page is read on every poll and gets its entities; unticked ones are skipped. You can change the choice later under Configure.",
+        "data": {
+          "pages": "Pages"
         }
       }
     },
@@ -33,7 +46,8 @@
       "unknown": "Unexpected error occurred during setup."
     },
     "abort": {
-      "already_configured": "This XCC controller is already configured."
+      "already_configured": "This XCC controller is already configured.",
+      "reauth_successful": "The credentials were updated."
     }
   },
   "options": {
@@ -43,15 +57,19 @@
         "description": "Configure advanced options for your XCC controller",
         "data": {
           "scan_interval": "Scan Interval (seconds)",
+          "language": "Language",
           "regenerate_entity_ids": "Regenerate entity IDs on next reload",
+          "pages": "Pages to read",
           "modbus_enabled": "Enable read-only Modbus telemetry",
           "modbus_scan_interval": "Modbus polling interval (seconds)"
         },
         "data_description": {
           "scan_interval": "How often to update data from the controller in seconds (10-3600, default: 120)",
+          "regenerate_entity_ids": "Rename any legacy entity IDs (e.g. containing the controller IP address) to the canonical xcc_<name> form and drop duplicates. Runs once on the next reload; the toggle is cleared afterwards. Warning: recorder history is keyed by entity_id, so renamed entities start with fresh history.",
+          "language": "Language of entity names and of select options. Entity IDs do not change. Select options do: an automation that sets a select by its English text needs the Czech text after a switch to Czech, and the other way round.",
+          "pages": "Pages of the controller's menu that are read and get entities. Pages the controller reports in use are ticked by default. Unticking a page removes its entities at the reload; ticking it again brings them back under the same entity IDs.",
           "modbus_enabled": "Uses the controller IP, TCP port 502 and unit 1. Stop any other Modbus client for this controller before enabling.",
-          "modbus_scan_interval": "Independent of web polling. Range 10-3600 seconds; default 15.",
-          "regenerate_entity_ids": "Rename any legacy entity IDs (e.g. containing the controller IP address) to the canonical xcc_name form and drop duplicates. Runs once on the next reload; the toggle is cleared afterwards. Warning: recorder history is keyed by entity_id, so renamed entities start with fresh history."
+          "modbus_scan_interval": "Independent of web polling. Range 10-3600 seconds; default 15."
         }
       }
     }

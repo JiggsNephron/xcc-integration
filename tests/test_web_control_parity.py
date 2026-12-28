@@ -29,14 +29,15 @@ def test_descriptor_integer_curve_and_actions():
     <row><time prop="TSC-CAS"/><time prop="READONLY" config="readonly"/></row>
     <row><button prop="MAIN-PRIORIZATORSPOTREBY-PRITUV-SANITACE" value="0" text_en="Stop"/>
     <button prop="MAIN-PRIORIZATORSPOTREBY-PRITUV-SANITACE" value="1" text_en="Run"/></row></page>'''})
-    assert configs["TO-EK101"]["step"] == 1
-    assert configs["TO-EK101"]["unit"] == "°C"
-    assert "point 11" in configs["TO-EK101"]["friendly_name_en"]
+    assert configs["TO-EK101"]["digits"] == 0
+    assert helpers.number_step(configs["TO-EK101"]["step"], "__R1_SINT_d") == 1
+    assert configs["TO-EK101"]["entity_type"] == "number"
+    # Full table labels/units are tested against the captured curve end to end.
     assert configs["TSC-CAS"]["time_control"]
     assert not configs["READONLY"]["time_control"]
     sanitation = configs["MAIN-PRIORIZATORSPOTREBY-PRITUV-SANITACE"]
-    assert sanitation["button_value"] == "1"
-    assert [x["value"] for x in sanitation["button_actions"]] == ["0", "1"]
+    assert sanitation["value"] == "1"
+    assert [x["value"] for x in sanitation["other_buttons"]] == ["0"]
 
 
 def test_curve_pipeline_preserves_both_circuits_and_ignores_floor_curing():
@@ -45,7 +46,7 @@ def test_curve_pipeline_preserves_both_circuits_and_ignores_floor_curing():
         raw += client_module.parse_xml_entities(f'<root><INPUT P="TO-EK00" NAME="{register}_REAL_.1f" VALUE="-13"/><INPUT P="TO-NATOP-START" NAME="__R30_BOOL_i" VALUE="1"/></root>', page)
     data, metadata = helpers.process_entities(raw, {"TO-EK00": {"entity_type": "number", "writable": True}}, "english")
     assert set(data["numbers"]) == {"xcc_to_ek00", "xcc_okruh1_ek00"}
-    assert all(x["device"] == "OKRUH" for x in metadata.values())
+    assert all(metadata[key]["device"] == "OKRUH" for key in data["numbers"])
 
 
 def metadata(prop, writable=False, register="__R100_TIME_Thh:mm"):
@@ -70,6 +71,14 @@ def test_clock_selection_and_duration_format():
     assert "period 2 end" in controls.schedule_name("PAGE-TUV11-US-MON-TOFF2")
 
 
+def test_new_upstream_clock_controls_are_additive_and_descriptor_gated():
+    item = metadata("PAGE-TUV21-CS-MON-TON1", True)
+    item["descriptor_config"]["entity_type"] = "time"
+    assert controls.clock_control(item)
+    item["descriptor_config"]["time_control"] = False
+    assert not controls.clock_control(item)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prop,page,raw_prop", [
     ("TO-EK00", "OKRUH20.XML", "TO-EK00"),
@@ -82,54 +91,51 @@ def test_clock_selection_and_duration_format():
     ("MAIN-PRIORIZATORSPOTREBY-PRITUV-SANITACE", "TUV11.XML", "MAIN-PRIORIZATORSPOTREBY-PRITUV-SANITACE"),
 ])
 async def test_native_write_routes(prop, page, raw_prop):
+    raw = client_module.parse_xml_entities(
+        f'<root><INPUT P="{raw_prop}" NAME="__R100_TIME_Thh:mm" VALUE="08:00"/></root>', page)
+    _, metadata = helpers.process_entities(raw, {}, "english")
+    target = writer.resolve_write_target("xcc_" + helpers.format_entity_id_suffix(prop), metadata)
+    assert (target.page, target.register) == (page, "__R100_TIME_Thh:mm")
     client = client_module.XCCClient("192.0.2.1", "test", "test")
-    client.fetch_page = AsyncMock(return_value=f'<root><INPUT P="{raw_prop}" NAME="__R100_TIME_Thh:mm" VALUE="08:00"/></root>')
     response = MagicMock(status=200)
+    response.read = AsyncMock(return_value=b"<ok/>")
     context = MagicMock()
     context.__aenter__ = AsyncMock(return_value=response)
     context.__aexit__ = AsyncMock(return_value=False)
     client.session = MagicMock()
     client.session.post.return_value = context
-    assert await client.set_value(prop, "0")
-    client.fetch_page.assert_awaited_once_with(page)
-    client.session.post.assert_called_once_with(f"http://192.0.2.1/{page}", data={"__R100_TIME_Thh:mm": "0"})
-    assert await client.set_value("PAGE-TUV11-PAGENAME", "test") is False
+    assert await client.write_register(target.page, target.register, "0")
+    client.session.post.assert_called_once_with(
+        f"http://192.0.2.1/{page}", data={"__R100_TIME_Thh:mm": "0"})
 
 
 @pytest.mark.asyncio
 async def test_discovery_follows_enabled_circuits_and_curve_groups():
-    client = client_module.XCCClient("192.0.2.1", "test", "test")
-    client.discover_active_pages = AsyncMock(return_value={
-        "okruh.xml?page=3": {"active": True, "enabled": True, "name": "Guest wing"},
-        "okruh.xml?page=4": {"active": False, "enabled": False, "name": "Unused"},
-    })
-    client.discover_data_pages = AsyncMock(return_value={"okruh.xml": ["OKRUH10.XML", "OKRUH11.XML"]})
-    client.fetch_page = AsyncMock(return_value="<root>" + " " * 120 + "</root>")
-    descriptors, pages = await client.auto_discover_all_pages()
-    assert "okruh.xml" in descriptors
-    assert set(pages) == {"OKRUH13.XML", "OKRUH23.XML"}
-    assert all(call.args[0] != "OKRUH24.XML" for call in client.fetch_page.await_args_list)
+    pages = _load_module("_fork_pages_curve", "pages.py")
+    menu = [pages.MenuPage("okruh.xml?page=3", "Guest wing", "", True),
+            pages.MenuPage("okruh.xml?page=4", "Unused", "", False)]
+    selected = pages.selected_pages(menu, {})
+    assert [page.url for page in selected] == ["okruh.xml?page=3"]
+    xml = '<page><block data="OKRUH1"/><block data="OKRUH2"/></page>'
+    assert set(pages.data_pages_of(selected[0], xml)) == {"OKRUH13.XML", "OKRUH23.XML"}
 
 
 @pytest.mark.asyncio
 async def test_declared_temperature_raising_page_is_discovered():
-    client = client_module.XCCClient("192.0.2.1", "test", "test")
-    async def fetch(page):
-        if page == "tuv1.xml":
-            return '<page><block data="TUV13"/><block data="TUV12"/></page>'
-        if page == "TUV13.XML":
-            return "<root>" + " " * 120 + "</root>"
-        raise OSError("not installed")
-    client.fetch_page = AsyncMock(side_effect=fetch)
-    result = await client.discover_data_pages(["tuv1.xml"])
-    assert result == {"tuv1.xml": ["TUV13.XML"]}
+    pages = _load_module("_fork_pages_tuv", "pages.py")
+    page = pages.MenuPage("tuv1.xml", "DHW", "", True)
+    assert set(pages.data_pages_of(
+        page, '<page><block data="TUV13"/><block data="TUV12"/></page>'
+    )) == {"TUV13.XML", "TUV12.XML"}
 
 
 def test_time_entity_write_resolution_preserves_sensor_register():
-    data = {"entities": [{"entity_id": "xcc_page_tuv11_us_mon_ton1", "prop": "PAGE-TUV11-US-MON-TON1", "attributes": {"internal_name": "__R39409_TIME_Thh:mm"}}]}
-    resolved = writer.resolve_property("xcc_page_tuv11_us_mon_ton1", data, {})
+    key = "xcc_page_tuv11_us_mon_ton1"
+    metadata = {key: {"prop": "PAGE-TUV11-US-MON-TON1", "page": "TUV11.XML",
+                     "data": {"attributes": {"internal_name": "__R39409_TIME_Thh:mm"}}}}
+    resolved = writer.resolve_write_target(key, metadata)
     assert resolved.prop == "PAGE-TUV11-US-MON-TON1"
-    assert resolved.internal_name == "__R39409_TIME_Thh:mm"
+    assert resolved.register == "__R39409_TIME_Thh:mm"
 
 
 def test_time_platform_loads_once_and_preserves_identity():
@@ -170,23 +176,17 @@ def test_time_platform_loads_once_and_preserves_identity():
 
 
 def test_sanitation_stop_preserves_run_identity_and_action_values():
-    tree = ast.parse((ROOT / "button.py").read_text(encoding="utf-8"))
-    class Button:
-        def __init__(self, coordinator, data):
-            self.entity_id_suffix = data["entity_id"]
-            self.entity_id = "button." + self.entity_id_suffix
-            self._attr_unique_id = "ip_" + self.entity_id_suffix
-            self._button_value = "1"
-    node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "XCCSanitationStop")
-    ns = {"XCCButton": Button}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), "button.py", "exec"), ns)
-    original = "xcc_main_priorizatorspotreby_prituv_sanitace"
-    run = Button(None, {"entity_id": original})
-    stop = ns["XCCSanitationStop"](None, {"entity_id": original})
-    assert run.entity_id == "button." + original
-    assert stop.entity_id == run.entity_id + "_stop"
-    assert stop._attr_unique_id == run._attr_unique_id + "_stop"
-    assert (run._button_value, stop._button_value) == ("1", "0")
+    prop = "MAIN-PRIORIZATORSPOTREBY-PRITUV-SANITACE"
+    raw = client_module.parse_xml_entities(
+        f'<root><INPUT P="{prop}" NAME="__R20.1_BOOL_i" VALUE="0"/></root>', "TUV11.XML")
+    _, metadata = helpers.process_entities(raw, {prop: {
+        "entity_type": "button", "writable": True, "value": "1",
+        "other_buttons": [{"value": "0", "friendly_name_en": "Stop"}],
+    }}, "english")
+    key = "xcc_" + helpers.format_entity_id_suffix(prop)
+    assert metadata[key]["descriptor_config"]["value"] == "1"
+    assert metadata[key + "_stop"]["descriptor_config"]["value"] == "0"
+    assert writer.resolve_write_target(key + "_stop", metadata).register == "__R20.1_BOOL_i"
 
 
 @pytest.mark.asyncio

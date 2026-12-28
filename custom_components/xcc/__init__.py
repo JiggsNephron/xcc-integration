@@ -8,7 +8,7 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 
 from .const import (
@@ -57,6 +57,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     _LOGGER.debug("Setting up XCC integration for %s", entry.data.get("ip_address"))
 
+    # Discard only upstream's obsolete internal cleanup request, never entities.
+    if "clean_up_entities" in entry.options:
+        hass.config_entries.async_update_entry(
+            entry, options={key: value for key, value in entry.options.items()
+                            if key != "clean_up_entities"},
+        )
+
     # Create data update coordinator
     coordinator = XCCDataUpdateCoordinator(hass, entry)
 
@@ -88,6 +95,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if coordinator.modbus_coordinator is not None:
             await coordinator.modbus_coordinator.async_shutdown()
         hass.data[DOMAIN].pop(entry.entry_id)
+        raise
+    except ConfigEntryAuthFailed:
+        await coordinator.async_shutdown()
+        if coordinator.modbus_coordinator is not None:
+            await coordinator.modbus_coordinator.async_shutdown()
+        hass.data[DOMAIN].pop(entry.entry_id, None)
         raise
     except Exception as err:
         if coordinator.modbus_coordinator is None:
@@ -240,3 +253,30 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN].pop(entry.entry_id)
 
     return unload_ok
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Preserve existing registry IDs, names and enabled controls on upgrade.
+
+    Upstream's minor migrations remove old-platform entities and disable
+    controls. This fork retains those compatibility entities intentionally.
+    No registry mutation is needed to read the new descriptor format.
+    """
+    if entry.version != 1:
+        return False
+    if entry.minor_version < 4:
+        from homeassistant.helpers import entity_registry as er
+
+        registry = er.async_get(hass)
+        legacy = (
+            "modbus_enabled" in entry.options
+            or "modbus_enabled" in entry.data
+            or any(
+                item.unique_id.endswith(("_time_control", "_duration_minutes"))
+                for item in er.async_entries_for_config_entry(registry, entry.entry_id)
+            )
+        )
+        hass.config_entries.async_update_entry(
+            entry, minor_version=4,
+            options={**entry.options, "legacy_compatibility": legacy},
+        )
+    return True

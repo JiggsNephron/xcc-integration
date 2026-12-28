@@ -6,15 +6,21 @@ read-only Modbus measurements.
 
 This is the **JiggsNephron community fork** of
 [pvyleta/xcc-integration](https://github.com/pvyleta/xcc-integration), based on
-upstream **1.16.2** with the additions below. It is not an AC Heating/Teco
+upstream **2.1.0** with the compatibility and Modbus additions below. It is not an AC Heating/Teco
 vendor-supported integration. Credit to the upstream contributors and the
 earlier [xcc-graph project](https://github.com/Pdobry/xcc-graph).
 
-**Current integration release: [v1.16.2.post2](https://github.com/JiggsNephron/xcc-integration/releases/tag/v1.16.2.post2).**
+**This branch prepares 2.1.0.post1; it is not yet a published release.**
+The 2.1 base brings controller-menu page selection, descriptor/register-based
+writes, dynamic discovery, session recovery and room-zone support. Many features
+below are now shared with upstream; this fork additionally preserves its earlier
+entity/control identities and optional Modbus support.
+
+**Latest published stable integration release: [v1.16.2.post2](https://github.com/JiggsNephron/xcc-integration/releases/tag/v1.16.2.post2).**
 See the [release history](https://github.com/JiggsNephron/xcc-integration/releases)
 and [integration changelog](INTEGRATION_CHANGELOG.md) for exact changes.
 
-## What this fork adds
+## What this fork provides
 
 - **Native schedule controls:** edit verified weekly zone/DHW attenuation
   periods, sanitation start time and scheduled DHW temperature-raising times
@@ -81,7 +87,8 @@ dated implementation notes; use the release changelog for the current version.
 3. Restart Home Assistant to load the integration.
 4. Go to **Settings → Devices & Services → Add Integration**, search for
    **XCC Heat Pump Controller**, and enter the controller IP and credentials.
-5. Choose English or Czech and a web polling interval (default **120 seconds**).
+5. Choose English or Czech, a web polling interval (default **120 seconds**) and
+   the controller pages to read. Upgrades retain the prior fork page coverage.
    Leave **entity-ID regeneration off** unless deliberately migrating legacy IDs.
 6. Check the readings before using controls. If enabling Modbus, read the
    single-connection warning below first. Verify schedules and curves against

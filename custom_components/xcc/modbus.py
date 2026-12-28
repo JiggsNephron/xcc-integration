@@ -63,6 +63,7 @@ class XCCModbusCoordinator(DataUpdateCoordinator):
             update_interval=timedelta(seconds=max(10, min(3600, int(interval)))),
         )
         self.host = entry.data["ip_address"]
+        self.config_entry_id = entry.entry_id
         self.language = entry.data.get(CONF_LANGUAGE, DEFAULT_LANGUAGE)
         self._client = AsyncModbusTcpClient(
             self.host, port=502, timeout=3, retries=0, reconnect_delay=0,

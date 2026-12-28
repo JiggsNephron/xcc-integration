@@ -41,9 +41,13 @@ class XCCModbusSensor(CoordinatorEntity, SensorEntity):
         self.entity_description = description
         self._attr_unique_id = f"{coordinator.host}_modbus_{description.key}"
         self.entity_id = f"sensor.xcc_modbus_{description.key}"
-        parent = dr.async_get(coordinator.hass).async_get_device(
-            identifiers={(DOMAIN, coordinator.host)}
-        )
+        registry = dr.async_get(coordinator.hass)
+        if hasattr(registry, "async_get_device_by_identifier"):
+            parent = registry.async_get_device_by_identifier(
+                (DOMAIN, coordinator.host), coordinator.config_entry_id
+            )
+        else:
+            parent = registry.async_get_device(identifiers={(DOMAIN, coordinator.host)})
         self._attr_device_info = {
             "identifiers": {(DOMAIN, f"{coordinator.host}_STAVJED")},
             "name": "Unit Status" if coordinator.language == LANGUAGE_ENGLISH else "Stav jednotky",

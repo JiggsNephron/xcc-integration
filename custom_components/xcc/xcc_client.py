@@ -6,6 +6,7 @@ Reusable authentication and data fetching for CLI, pyscript, and HA integration.
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 
@@ -14,73 +15,62 @@ from lxml import etree
 from yarl import URL
 
 try:
-    from .descriptor_parser import XCCDescriptorParser
+    from .descriptor_parser import XCCDescriptorParser, qualify_program_prop
 except ImportError:
     # For standalone usage
-    from descriptor_parser import XCCDescriptorParser
+    from descriptor_parser import XCCDescriptorParser, qualify_program_prop
 
 # Global lock to prevent concurrent authentication attempts to the same IP
+_LOGGER = logging.getLogger(__name__)
+
 _auth_locks = {}
 
 # ---------------------------------------------------------------------------
 # Heating-circuit (okruh) namespacing
 #
 # Every circuit's data page (OKRUH10.XML = circuit 0, OKRUH12.XML = circuit 2,
-# ...) carries the SAME unprefixed ``TO-*`` props and the same three
-# ``BLOKYSPOTREBY-*`` live-status props, plus weather/room influence diagnostics.
-# The okruh.xml descriptor is
-# byte-identical for every ``?page=N``. Entities are keyed by prop alone, so
+# ...) carries the SAME prop names, and the okruh.xml descriptor is
+# byte-identical for every ``?page=N``. Almost every prop on those pages is
+# page-local (own register per circuit). Entities are keyed by prop alone, so
 # without a namespace two circuits collide and one is silently dropped.
-# Circuit 0 keeps its bare names so existing entity_ids/unique_ids (and recorder
-# history) are untouched; every other circuit is namespaced to ``OKRUH<n>-*``.
+# Circuit 0 keeps the bare names so existing entity_ids and unique_ids (and
+# their recorder history) are untouched; every other circuit is namespaced to
+# ``OKRUH<n>-*``.
 # ---------------------------------------------------------------------------
-_OKRUH_DATA_PAGE_RE = re.compile(r"^OKRUH[12](\d+)\.XML$")
+# OKRUH<block><circuit>.XML: blocks 1-3 of okruh.xml, each on its own page.
+_OKRUH_DATA_PAGE_RE = re.compile(r"^OKRUH[1-9](\d+)\.XML$")
 _OKRUH_PROP_RE = re.compile(r"^OKRUH(\d+)-(.+)$")
 _CIRCUIT_PROP_PREFIX = "TO-"
-# Verified against upstream's simultaneous three-circuit capture. Everything
-# else on a circuit page is local, including future fields not in our old list.
-CIRCUIT_GLOBAL_PROPS = frozenset({
-    "CELKOVEPRAZDNINY", "FVE-CONFIG-ENABLED", "FVE-CONFIG-SCHOVATPRETAPENI",
-    "SCAS", "SCHYBA", "SCOMPACT", "SNAZEV1", "SNAZEV2",
-    "SPOTOVECENY-DSMODE", "SVENKU", "SZAPNUTO", "VARIANTAMETEO",
+
+# Props an okruh page carries on the same register for every circuit: one
+# value system-wide, so they stay bare and dedupe across pages. Anything not
+# listed is treated as page-local; a missed global only costs a redundant
+# entity, a missed page-local prop would be dropped. Pinned against a
+# same-moment capture of every circuit page by tests/test_circuit_namespacing.py.
+CIRCUIT_GLOBAL_PROPS: frozenset[str] = frozenset({
+    "CELKOVEPRAZDNINY",
+    "FVE-CONFIG-ENABLED",
+    "FVE-CONFIG-SCHOVATPRETAPENI",
+    "SCAS",
+    "SCHYBA",
+    "SCOMPACT",
+    "SNAZEV1",
+    "SNAZEV2",
+    "SPOTOVECENY-DSMODE",
+    "SPOTOVECENYSTATS-DATA0-ACTPRICE",
+    "SPOTOVECENYSTATS-DATA0-DATAVALID",
+    "SPOTOVECENYSTATS-DATA0-MAXIMAL",
+    "SPOTOVECENYSTATS-DATA0-MINIMAL",
+    "SVENKU",
+    "SZAPNUTO",
+    "VARIANTAMETEO",
     "WEB-OKRUHYODKAZPOCASI",
 })
-_CIRCUIT_SCOPED_PROPS = frozenset(
-    {
-        "BLOKYSPOTREBY-OK",
-        "BLOKYSPOTREBY-SET",
-        "BLOKYSPOTREBY-UTLUM",
-        "TOPNEOKRUHYOUT-POCASIVLIV",
-        "TOPNEOKRUHYADAPTACEOUT",
-        "MZ",
-        "WEB-VOLBYVLIVUPROSTORU",
-        "WEB-BLOKREZIM-UTLUMBIVALENCE",
-        "WEB-BLOKREZIM-PROSTORADAPTIVNI",
-        "WEB-VLIVPROSTORU-ADAPTIVNIMAXT",
-        "WEB-VLIVPROSTORU-ADAPTIVNIMINT",
-        "OKRUHDOCASNEBEZCIDLA",
-        "MAIN-PRIORIZATORSPOTREBY-PRITOPNEOKRUHY-SPOTSTATS-BOOST",
-        "MAIN-PRIORIZATORSPOTREBY-PRITOPNEOKRUHY-SPOTSTATS-ECO",
-        "MAIN-PRIORIZATORSPOTREBY-PRITOPNEOKRUHY-SPOTSTATS-OFF",
-        "MAIN-PRIORIZATORSPOTREBY-PRITOPNEOKRUHY-SPOTSTATS-IGNORED",
-    }
-)
 
 
-def qualify_page_prop(prop: str, page: str) -> str:
-    """Namespace page-local diagnostics without reusing mixed schedule history."""
-    if not prop:
-        return prop
-    if (prop.upper() in {"PAGENAME", "ICONNO"} or re.fullmatch(
-        r"(?:US|CS|CT)-(?:MON|TUE|WED|THU|FRI|SAT|SUN)-T(?:ON|OFF)[12]", prop.upper()
-    )) and re.fullmatch(r"[A-Z0-9]+\.XML", page.upper()):
-        return f"PAGE-{page.upper()[:-4]}-{prop}"
-    return qualify_circuit_prop(prop, circuit_from_okruh_page(page))
-
-
-def okruh_data_page(circuit: int, group: int = 1) -> str:
+def okruh_data_page(circuit: int) -> str:
     """Return the data-page filename carrying ``circuit``'s live values."""
-    return f"OKRUH{group}{circuit}.XML"
+    return f"OKRUH1{circuit}.XML"
 
 
 def circuit_from_okruh_page(page: str) -> int | None:
@@ -90,56 +80,130 @@ def circuit_from_okruh_page(page: str) -> int | None:
 
 
 def qualify_circuit_prop(prop: str, circuit: int | None) -> str:
-    """Namespace a circuit-scoped prop for circuits above 0.
+    """Namespace a page-local prop of a circuit above 0 to ``OKRUH<n>-*``.
 
-    All fields except the verified system-wide register whitelist are local.
-    Existing TO-* identities retain their historical prefix-stripped form.
-    qualify_page_prop handles our existing PAGE-* identity/schedule aliases
-    first so native time controls and recorder history remain unchanged.
+    ``TO-X`` becomes ``OKRUH<n>-X`` (the v1.15.17 form, kept for its
+    unique_ids); any other prop ``X`` becomes ``OKRUH<n>-X`` whole. No okruh
+    page publishes both ``TO-X`` and ``X``, so the two forms cannot collide.
+    :data:`CIRCUIT_GLOBAL_PROPS` stay bare.
     """
     if not circuit or not prop:
         return prop
-    prop_upper = prop.upper()
-    if prop_upper.startswith(_CIRCUIT_PROP_PREFIX):
-        suffix = prop[len(_CIRCUIT_PROP_PREFIX):]
-    elif prop_upper in CIRCUIT_GLOBAL_PROPS:
+    upper = prop.upper()
+    if upper in CIRCUIT_GLOBAL_PROPS:
         return prop
-    else:
-        suffix = prop
-    return f"OKRUH{circuit}-{suffix}"
+    if upper.startswith(_CIRCUIT_PROP_PREFIX):
+        prop = prop[len(_CIRCUIT_PROP_PREFIX):]
+    return f"OKRUH{circuit}-{prop}"
 
 
-def unqualify_circuit_prop(prop: str) -> tuple[str, int | None]:
-    """Inverse of :func:`qualify_circuit_prop`.
+# ---------------------------------------------------------------------------
+# Room-zone (MZO) namespacing
+# ---------------------------------------------------------------------------
+# mzona.xml describes one zone; MZONA1<n>.XML (zone n, 0-15) carries its values
+# under the same prop names on every page. Unlike circuits, zone 0 has no
+# earlier bare entities to preserve, so every zone is namespaced: the long
+# controller prefix is dropped and ``MZONA<n>-`` put in its place.
+_MZONA_DATA_PAGE_RE = re.compile(r"^MZONA1(\d+)\.XML$")
+_MZONA_PROP_RE = re.compile(r"^MZONA(\d+)-(.+)$")
+_ZONE_PROP_PREFIX = "MULTIZONOVEOVLADANI-ZONA-"
+_ZONE_STATS_PROP_PREFIX = "MULTIZONOVEOVLADANISTATS-ZONA-"
+_ZONE_STATS_SHORT = "STATS-"
 
-    Returns ``(base_prop, circuit)``. ``circuit`` is None when ``prop`` is not
-    circuit-namespaced, in which case ``base_prop`` is returned unchanged.
+
+def mzona_data_page(zone: int) -> str:
+    """Return the data-page filename carrying ``zone``'s live values."""
+    return f"MZONA1{zone}.XML"
+
+
+def zone_from_mzona_page(page: str) -> int | None:
+    """Return the zone index a data page belongs to, or None."""
+    match = _MZONA_DATA_PAGE_RE.match((page or "").upper())
+    return int(match.group(1)) if match else None
+
+
+def qualify_zone_prop(prop: str, zone: int | None) -> str:
+    """Namespace a zone page's prop to ``MZONA<n>-*``.
+
+    ``MULTIZONOVEOVLADANI-ZONA-X`` becomes ``MZONA<n>-X``,
+    ``MULTIZONOVEOVLADANISTATS-ZONA-X`` becomes ``MZONA<n>-STATS-X`` and any
+    other page-local prop ``X`` becomes ``MZONA<n>-X``.
+    :data:`CIRCUIT_GLOBAL_PROPS` stay bare.
     """
-    match = _OKRUH_PROP_RE.match((prop or "").upper())
+    if zone is None or not prop:
+        return prop
+    upper = prop.upper()
+    if upper in CIRCUIT_GLOBAL_PROPS:
+        return prop
+    if upper.startswith(_ZONE_STATS_PROP_PREFIX):
+        prop = _ZONE_STATS_SHORT + prop[len(_ZONE_STATS_PROP_PREFIX):]
+    elif upper.startswith(_ZONE_PROP_PREFIX):
+        prop = prop[len(_ZONE_PROP_PREFIX):]
+    return f"MZONA{zone}-{prop}"
+
+
+def unqualify_zone_prop(prop: str) -> tuple[tuple[str, ...], int | None]:
+    """Inverse of :func:`qualify_zone_prop`: ``(page names to try, zone)``."""
+    match = _MZONA_PROP_RE.match((prop or "").upper())
     if not match:
-        return prop, None
-    suffix = match.group(2)
-    if suffix in _CIRCUIT_SCOPED_PROPS:
-        return suffix, int(match.group(1))
-    return f"{_CIRCUIT_PROP_PREFIX}{suffix}", int(match.group(1))
+        return (prop,), None
+    rest = match.group(2)
+    bases = [f"{_ZONE_PROP_PREFIX}{rest}", rest]
+    if rest.startswith(_ZONE_STATS_SHORT):
+        bases.insert(0, f"{_ZONE_STATS_PROP_PREFIX}{rest[len(_ZONE_STATS_SHORT):]}")
+    return tuple(bases), int(match.group(1))
 
 
-def circuit_prop_candidates(prop: str) -> tuple[str, ...]:
-    """Resolve either native spelling without guessing its register or page.
-
-    Keep the old single-base helper for curve filtering and existing callers;
-    descriptor and write lookups must accept newly namespaced bare fields too.
-    """
-    base, circuit = unqualify_circuit_prop(prop)
-    if circuit is None:
-        return (base,)
-    suffix = _OKRUH_PROP_RE.fullmatch(prop.upper()).group(2)
-    return tuple(dict.fromkeys((base, f"TO-{suffix}", suffix)))
+def qualify_page_prop(prop: str, page: str) -> str:
+    """Namespace ``prop`` by the circuit or zone its data page belongs to."""
+    zone = zone_from_mzona_page(page)
+    if zone is not None:
+        return qualify_zone_prop(prop, zone)
+    # Retain this fork's page-local telemetry and schedule identities.
+    if prop and (prop.upper() in {"PAGENAME", "ICONNO"} or re.fullmatch(
+        r"(?:US|CS|CT)-(?:MON|TUE|WED|THU|FRI|SAT|SUN)-T(?:ON|OFF)[12]", prop.upper()
+    )) and re.fullmatch(r"[A-Z0-9]+\.XML", page.upper()):
+        return f"PAGE-{page.upper()[:-4]}-{prop}"
+    return qualify_circuit_prop(prop, circuit_from_okruh_page(page))
 
 
 def ordered_unique_pages(pages: list[str]) -> list[str]:
-    """Pin duplicate ownership across restarts instead of hash/set order."""
+    """Dedupe data pages into a stable order.
+
+    ``process_entities`` keeps the first entity per prop in fetch order, so this
+    order decides which page owns a prop that several pages publish. Set order
+    follows per-process string hashing and reshuffled that owner on every HA
+    start. Sorted, ``OKRUH10.XML`` (circuit 0) precedes every other circuit's
+    page, so a bare prop several okruh pages share resolves to circuit 0.
+    """
     return sorted(set(pages))
+
+
+def unqualify_circuit_prop(prop: str) -> tuple[tuple[str, ...], int | None]:
+    """Inverse of :func:`qualify_circuit_prop`.
+
+    Returns ``(bases, circuit)``: the page's own name for ``OKRUH<n>-X`` is
+    either ``TO-X`` or ``X``, so ``bases`` lists both, ``TO-X`` first. The
+    caller picks the one its page or descriptor table holds. Not namespaced:
+    ``((prop,), None)``.
+    """
+    match = _OKRUH_PROP_RE.match((prop or "").upper())
+    if not match:
+        return (prop,), None
+    rest = match.group(2)
+    return (f"{_CIRCUIT_PROP_PREFIX}{rest}", rest), int(match.group(1))
+
+
+class XCCAuthError(Exception):
+    """The controller answered the login and refused the credentials."""
+
+
+# What fetch_pages returns for a page the controller does not have.
+PAGE_NOT_FOUND = "Error: not found"
+
+
+class XCCPageNotFound(Exception):
+    """The controller has no such page (HTTP 404). Not worth a retry."""
 
 
 class XCCClient:
@@ -160,7 +224,12 @@ class XCCClient:
         self.descriptor_parser = XCCDescriptorParser()
 
     async def __aenter__(self):
-        await self.connect()
+        try:
+            await self.connect()
+        except BaseException:
+            # __aexit__ does not run when entry fails.
+            await self.close()
+            raise
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
@@ -168,9 +237,6 @@ class XCCClient:
 
     async def close(self):
         """Close the session and clean up connections."""
-        import logging
-
-        _LOGGER = logging.getLogger(__name__)
 
         if self.session and not self.session.closed:
             _LOGGER.debug("Closing XCC client session for %s", self.ip)
@@ -216,9 +282,6 @@ class XCCClient:
         )
 
         # Test if existing session works, otherwise authenticate
-        import logging
-
-        _LOGGER = logging.getLogger(__name__)
 
         _LOGGER.debug("Checking if existing session is valid")
         if not await self._test_session():
@@ -311,469 +374,8 @@ class XCCClient:
         )
         return content
 
-    async def discover_active_pages(self) -> dict[str, dict]:
-        """Discover active pages from main.xml and return page information.
-
-        Returns:
-            Dictionary with page URLs as keys and page info as values:
-            {
-                'okruh.xml?page=0': {
-                    'name': 'Radiátory',
-                    'active': True,
-                    'type': 'heating_circuit',
-                    'id': 1
-                },
-                ...
-            }
-        """
-        import logging
-        from lxml import etree
-
-        _LOGGER = logging.getLogger(__name__)
-
-        try:
-            # Fetch main page
-            _LOGGER.debug("Fetching main.xml to discover active pages")
-            main_content = await self.fetch_page("main.xml")
-
-            # Parse XML to find active pages
-            pages_info = {}
-
-            # Remove XML declaration and parse
-            import re
-            xml_clean = re.sub(r'<\?xml[^>]*\?>', '', main_content).strip()
-
-            # Wrap in root element if needed
-            if not xml_clean.startswith('<PAGE>'):
-                xml_clean = f'<PAGE>{xml_clean}</PAGE>'
-
-            root = etree.fromstring(xml_clean)
-
-            # Find all F elements (page definitions)
-            for f_elem in root.xpath('.//F'):
-                try:
-                    page_id = f_elem.get('N')
-                    page_url = f_elem.get('U')
-                    zone_id = f_elem.get('Z')  # For mixed zones
-
-                    if not page_url:
-                        continue
-
-                    # Extract page name from INPUTN elements
-                    name_elem = f_elem.xpath('.//INPUTN[@NAME and @VALUE]')
-                    page_name = name_elem[0].get('VALUE') if name_elem else f"Page {page_id}"
-
-                    # Check if page is active using multiple criteria
-                    is_active = False
-
-                    # Method 1: INPUTV with VALUE="1" (most common for user-configurable pages)
-                    active_elem_v = f_elem.xpath('.//INPUTV[@VALUE="1"]')
-                    if len(active_elem_v) > 0:
-                        is_active = True
-
-                    # Method 2: INPUTI with non-zero VALUE (for system pages like biv.xml)
-                    if not is_active:
-                        active_elem_i = f_elem.xpath('.//INPUTI[@VALUE and @VALUE!="0"]')
-                        if len(active_elem_i) > 0:
-                            # Additional check: some pages have meaningful non-zero values
-                            for elem in active_elem_i:
-                                value = elem.get('VALUE', '0')
-                                try:
-                                    int_value = int(value)
-                                    if int_value > 0:
-                                        is_active = True
-                                        break
-                                except ValueError:
-                                    pass
-
-                    # Method 3: Special handling for essential system pages
-                    if not is_active and page_url in ['biv.xml', 'bivtuv.xml', 'stavjed.xml']:
-                        # These pages are considered active if they have any configuration data
-                        config_elem = f_elem.xpath('.//INPUTI[@VALUE]')
-                        if len(config_elem) > 0:
-                            is_active = True
-
-                    # Determine page type based on URL
-                    page_type = self._determine_page_type(page_url)
-
-                    pages_info[page_url] = {
-                        'id': int(page_id) if page_id else None,
-                        'name': page_name,
-                        'active': is_active,
-                        # The circuit enable bit alone. 'active' also accepts a
-                        # non-zero INPUTI (an icon index), which every circuit
-                        # carries whether enabled or not — too loose to decide
-                        # which okruh data pages are worth polling.
-                        'enabled': len(active_elem_v) > 0,
-                        'type': page_type,
-                        'zone_id': int(zone_id) if zone_id else None
-                    }
-
-                    _LOGGER.debug(
-                        "Discovered page: %s (%s) - Active: %s, Type: %s",
-                        page_url, page_name, is_active, page_type
-                    )
-
-                except Exception as e:
-                    _LOGGER.warning("Error parsing page element: %s", e)
-                    continue
-
-            _LOGGER.info(
-                "Discovered %d pages, %d active",
-                len(pages_info),
-                sum(1 for p in pages_info.values() if p['active'])
-            )
-
-            return pages_info
-
-        except Exception as e:
-            _LOGGER.error("Failed to discover active pages: %s", e)
-            return {}
-
-    def parse_main_xml_config_entities(self, main_xml_content: str) -> list[dict]:
-        """Parse system configuration entities from main.xml.
-
-        Extracts INPUTV (feature visibility switches), INPUTD (device flags),
-        and INPUTMZ (mixed-zone flags) as settable entities.
-
-        Args:
-            main_xml_content: Raw XML content of main.xml
-
-        Returns:
-            List of entity dictionaries with the same structure as parse_xml_entities()
-        """
-        entities = []
-
-        try:
-            from lxml import etree
-            parser = etree.XMLParser(recover=True)
-            root = etree.fromstring(main_xml_content.encode("utf-8", errors="replace"), parser)
-
-            # Parse per-feature INPUTV (visibility switches) inside <F> elements
-            for f_elem in root.xpath(".//F[@N and @U]"):
-                page_id = f_elem.get("N", "")
-                page_url = f_elem.get("U", "")
-
-                # Get page name from INPUTN for friendly naming
-                name_elems = f_elem.xpath(".//INPUTN[@VALUE]")
-                page_name = name_elems[0].get("VALUE") if name_elems else f"Page {page_id}"
-
-                # INPUTV: feature visibility switch
-                for v_elem in f_elem.xpath(".//INPUTV[@NAME and @VALUE]"):
-                    name_attr = v_elem.get("NAME", "")
-                    value = v_elem.get("VALUE", "0")
-                    prop = f"SYSCONFIG-PAGE{page_id}-VISIBLE"
-
-                    entities.append({
-                        "entity_type": "switch",
-                        "state": value,
-                        "attributes": {
-                            "field_name": prop,
-                            "value": value,
-                            "page": "main.xml",
-                            "internal_name": name_attr,
-                            "data_type": "boolean",
-                            "friendly_name": f"{page_name} Visible",
-                            "page_url": page_url,
-                        },
-                    })
-
-            # Parse top-level INPUTD (device flags)
-            for d_elem in root.xpath(".//INPUTD[@NAME and @VALUE]"):
-                name_attr = d_elem.get("NAME", "")
-                value = d_elem.get("VALUE", "0")
-                # Derive prop from NAME: __R38552.4_BOOL_i → SYSCONFIG-DEVICE-FLAG-38552-4
-                prop = f"SYSCONFIG-DEVICE-FLAG"
-
-                entities.append({
-                    "entity_type": "switch",
-                    "state": value,
-                    "attributes": {
-                        "field_name": prop,
-                        "value": value,
-                        "page": "main.xml",
-                        "internal_name": name_attr,
-                        "data_type": "boolean",
-                        "friendly_name": "Device Flag",
-                    },
-                })
-
-            # Parse top-level INPUTMZ (mixed-zone flag)
-            for mz_elem in root.xpath(".//INPUTMZ[@NAME and @VALUE]"):
-                name_attr = mz_elem.get("NAME", "")
-                value = mz_elem.get("VALUE", "0")
-                prop = "SYSCONFIG-MIXED-ZONE"
-
-                entities.append({
-                    "entity_type": "switch",
-                    "state": value,
-                    "attributes": {
-                        "field_name": prop,
-                        "value": value,
-                        "page": "main.xml",
-                        "internal_name": name_attr,
-                        "data_type": "boolean",
-                        "friendly_name": "Mixed Zone Enabled",
-                    },
-                })
-
-            _LOGGER.debug(
-                "Parsed %d system config entities from main.xml", len(entities)
-            )
-
-        except Exception as e:
-            _LOGGER.error("Failed to parse main.xml config entities: %s", e)
-
-        return entities
-
-    def _determine_page_type(self, page_url: str) -> str:
-        """Determine the type of page based on its URL.
-
-        Args:
-            page_url: The page URL (e.g., 'okruh.xml?page=0')
-
-        Returns:
-            Page type string
-        """
-        url_lower = page_url.lower()
-
-        if 'status.xml' in url_lower:
-            return 'status'  # Matches both STATUS.XML (data) and stavjed.xml (descriptor)
-        elif 'stavjed.xml' in url_lower:
-            return 'status'
-        elif 'okruh.xml' in url_lower:
-            return 'heating_circuit'
-        elif 'mzona.xml' in url_lower:
-            return 'mixed_zone'
-        elif 'bivtuv.xml' in url_lower:  # Check specific bivalent hot water first
-            return 'bivalent'
-        elif 'biv' in url_lower:  # Then general bivalent
-            return 'bivalent'
-        elif 'tuv' in url_lower:  # Then general hot water
-            return 'hot_water'
-        elif 'bazen' in url_lower or 'bazmist' in url_lower:
-            return 'pool'
-        elif 'fve.xml' in url_lower:
-            return 'photovoltaics'
-        elif 'fveinv.xml' in url_lower:
-            return 'pv_inverter'
-        elif 'vzt.xml' in url_lower:
-            return 'ventilation'
-        elif 'solar.xml' in url_lower:
-            return 'solar'
-        elif 'meteo.xml' in url_lower:
-            return 'weather_station'
-        elif 'pocasi.xml' in url_lower:
-            return 'weather_forecast'
-        elif 'elmer.xml' in url_lower:
-            return 'electricity_meter'
-        elif 'spot.xml' in url_lower:
-            return 'spot_pricing'
-        else:
-            return 'other'
-
-    async def discover_data_pages(self, descriptor_pages: list[str]) -> dict[str, list[str]]:
-        """Discover data pages by examining descriptor pages for references.
-
-        Args:
-            descriptor_pages: List of descriptor page URLs to examine
-
-        Returns:
-            Dictionary mapping descriptor pages to their data pages:
-            {
-                'fve.xml': ['FVE4.XML', 'FVE5.XML'],
-                'okruh.xml': ['OKRUH10.XML'],
-                ...
-            }
-        """
-        import logging
-        import re
-
-        _LOGGER = logging.getLogger(__name__)
-
-        data_pages_map = {}
-
-        for desc_page in descriptor_pages:
-            try:
-                _LOGGER.debug("Examining descriptor page %s for data page references", desc_page)
-
-                # Fetch the descriptor page
-                content = await self.fetch_page(desc_page)
-
-                # Look for common patterns that indicate data pages
-                data_pages = []
-
-                # Pattern 1: Look for uppercase XML references (e.g., FVE4.XML)
-                uppercase_refs = re.findall(r'[A-Z][A-Z0-9]*\.XML', content)
-                data_pages.extend(uppercase_refs)
-
-                # The temperature-raising block declares TUV13, which guessed
-                # suffixes miss. Do not discover unrelated unvalidated controls.
-                try:
-                    descriptor_root = etree.fromstring(content.encode())
-                    data_pages.extend(
-                        f"{block.get('data')}.XML"
-                        for block in descriptor_root.iter("block")
-                        if block.get("data") == "TUV13"
-                    )
-                except etree.XMLSyntaxError:
-                    pass
-
-                # Pattern 2: Look for specific data page patterns based on descriptor name
-                base_name = desc_page.replace('.xml', '').upper()
-
-                # Try common data page patterns
-                potential_patterns = [
-                    f"{base_name}1.XML",
-                    f"{base_name}4.XML",
-                    f"{base_name}10.XML",
-                    f"{base_name}11.XML",
-                ]
-
-                for pattern in potential_patterns:
-                    if pattern not in data_pages:
-                        # Test if this page exists by trying to fetch it
-                        try:
-                            test_content = await self.fetch_page(pattern)
-                            if not self._is_login_page(test_content) and len(test_content) > 100:
-                                data_pages.append(pattern)
-                                _LOGGER.debug("Found data page %s for descriptor %s", pattern, desc_page)
-                        except Exception:
-                            # Page doesn't exist or is not accessible
-                            pass
-
-                # Remove duplicates and filter valid pages
-                unique_pages = ordered_unique_pages(data_pages)
-                valid_pages = []
-
-                for page in unique_pages:
-                    try:
-                        # Quick validation - try to fetch the page
-                        test_content = await self.fetch_page(page)
-                        if not self._is_login_page(test_content) and len(test_content) > 50:
-                            valid_pages.append(page)
-                            _LOGGER.debug("Validated data page %s", page)
-                    except Exception as e:
-                        _LOGGER.debug("Data page %s not accessible: %s", page, e)
-
-                if valid_pages:
-                    data_pages_map[desc_page] = valid_pages
-                    _LOGGER.info("Found %d data pages for %s: %s", len(valid_pages), desc_page, valid_pages)
-                else:
-                    _LOGGER.debug("No data pages found for descriptor %s", desc_page)
-
-            except Exception as e:
-                _LOGGER.warning("Error examining descriptor page %s: %s", desc_page, e)
-                continue
-
-        return data_pages_map
-
-    async def auto_discover_all_pages(self) -> tuple[list[str], list[str]]:
-        """Automatically discover all available descriptor and data pages.
-
-        Returns:
-            Tuple of (descriptor_pages, data_pages) lists
-        """
-        import logging
-
-        _LOGGER = logging.getLogger(__name__)
-
-        try:
-            # Step 1: Discover active pages from main.xml
-            _LOGGER.info("Starting automatic page discovery...")
-            pages_info = await self.discover_active_pages()
-
-            # Step 2: Extract descriptor pages from active pages
-            descriptor_pages = []
-            for page_url, info in pages_info.items():
-                if info['active']:
-                    # Convert page URL to descriptor format
-                    # e.g., 'okruh.xml?page=0' -> 'okruh.xml'
-                    desc_page = page_url.split('?')[0]
-                    if desc_page not in descriptor_pages:
-                        descriptor_pages.append(desc_page)
-
-            # Step 3: Add stavjed.xml if not discovered (it's essential for system status)
-            if 'stavjed.xml' not in descriptor_pages:
-                try:
-                    test_content = await self.fetch_page('stavjed.xml')
-                    if not self._is_login_page(test_content) and len(test_content) > 100:
-                        descriptor_pages.append('stavjed.xml')
-                        _LOGGER.info("Added essential system status page: stavjed.xml")
-                except Exception as e:
-                    _LOGGER.debug("Essential page stavjed.xml not accessible: %s", e)
-
-            _LOGGER.info("Found %d descriptor pages: %s", len(descriptor_pages), descriptor_pages)
-
-            # Step 4: Discover data pages for each descriptor
-            data_pages_map = await self.discover_data_pages(descriptor_pages)
-
-            # Step 5: Flatten data pages list
-            data_pages = []
-            for desc_page, pages in data_pages_map.items():
-                data_pages.extend(pages)
-
-            # Step 5b: okruh data pages follow the circuits main.xml reports as
-            # enabled. discover_data_pages only probes a fixed name pattern
-            # (OKRUH10/OKRUH11), so on its own it polls circuits that are
-            # switched off and misses enabled ones outside the guess.
-            circuit_pages = []
-            for page_url, info in pages_info.items():
-                if not info.get('enabled'):
-                    continue
-                match = re.match(r'^okruh\.xml\?page=(\d+)$', str(page_url).strip().lower())
-                if not match:
-                    continue
-                candidate = okruh_data_page(int(match.group(1)))
-                try:
-                    probe = await self.fetch_page(candidate)
-                except Exception as e:
-                    _LOGGER.debug("Circuit data page %s not accessible: %s", candidate, e)
-                    continue
-                if self._is_login_page(probe) or len(probe) <= 100:
-                    _LOGGER.debug("Circuit data page %s empty or login page", candidate)
-                    continue
-                circuit_pages.append(candidate)
-                # Group 2 contains the curve, not another heating circuit.
-                curve_page = okruh_data_page(int(match.group(1)), group=2)
-                try:
-                    curve = await self.fetch_page(curve_page)
-                    if not self._is_login_page(curve) and len(curve) > 100:
-                        circuit_pages.append(curve_page)
-                except Exception as err:
-                    _LOGGER.debug("Curve page %s unavailable: %s", curve_page, err)
-                _LOGGER.info(
-                    "Circuit '%s' (%s) is enabled -> %s",
-                    info.get('name'), page_url, candidate,
-                )
-
-            if circuit_pages:
-                data_pages = [
-                    p for p in data_pages if not _OKRUH_DATA_PAGE_RE.match(p.upper())
-                ]
-                data_pages.extend(circuit_pages)
-
-            # Remove duplicates
-            data_pages = ordered_unique_pages(data_pages)
-
-            _LOGGER.info(
-                "Auto-discovery complete: %d descriptor pages, %d data pages",
-                len(descriptor_pages), len(data_pages)
-            )
-
-            return descriptor_pages, data_pages
-
-        except Exception as e:
-            _LOGGER.error("Auto-discovery failed: %s", e)
-            # Return fallback to current static pages
-            from .const import XCC_DESCRIPTOR_PAGES, XCC_DATA_PAGES
-            return XCC_DESCRIPTOR_PAGES, XCC_DATA_PAGES
-
     async def _test_session(self) -> bool:
         """Test if current session is valid."""
-        import logging
-
-        _LOGGER = logging.getLogger(__name__)
 
         try:
             _LOGGER.debug("Testing session validity for %s", self.ip)
@@ -800,9 +402,6 @@ class XCCClient:
     async def _authenticate(self):
         """Perform authentication and save session with retry logic."""
         import asyncio
-        import logging
-
-        _LOGGER = logging.getLogger(__name__)
 
         _LOGGER.debug(
             "Starting authentication for %s with username %s", self.ip, self.username
@@ -857,7 +456,7 @@ class XCCClient:
         session_id = None
         _LOGGER.debug("Extracting session ID from cookies")
         for cookie in self.session.cookie_jar:
-            _LOGGER.debug("Found cookie: %s=%s", cookie.key, cookie.value)
+            _LOGGER.debug("Found cookie: %s", cookie.key)
             if cookie.key == "SoftPLC":
                 session_id = cookie.value
                 break
@@ -869,7 +468,7 @@ class XCCClient:
             )
             raise Exception("No SoftPLC cookie found")
 
-        _LOGGER.debug("Found session ID: %s", session_id)
+        _LOGGER.debug("Found session ID (%d chars)", len(session_id))
 
         # Login with hashed password
         passhash = hashlib.sha1(f"{session_id}{self.password}".encode()).hexdigest()
@@ -899,7 +498,7 @@ class XCCClient:
                     self._is_login_page(response_text),
                     response_text[:200],
                 )
-                raise Exception("Authentication failed")
+                raise XCCAuthError("Authentication failed")
 
             _LOGGER.info("Authentication successful for %s", self.ip)
 
@@ -926,16 +525,25 @@ class XCCClient:
         except Exception:
             pass  # Non-critical
 
+    async def _recover_session(self) -> None:
+        """Re-authenticate after the controller answered with its login page.
+
+        Serialized per controller; a request that waited for the lock reuses
+        the session another request has just restored.
+        """
+        lock = _auth_locks.setdefault(self.ip, asyncio.Lock())
+        async with lock:
+            if not await self._test_session():
+                await self._authenticate()
+
     async def fetch_page(self, page: str) -> str:
         """Fetch XML page content with proper encoding detection and session validation."""
         import asyncio
-        import logging
-        import re
-
-        _LOGGER = logging.getLogger(__name__)
 
         try:
             async with self.session.get(f"http://{self.ip}/{page}") as resp:
+                if resp.status == 404:
+                    raise XCCPageNotFound(f"Failed to fetch {page}: 404")
                 if resp.status != 200:
                     raise Exception(f"Failed to fetch {page}: {resp.status}")
 
@@ -966,17 +574,7 @@ class XCCClient:
                     if self._is_login_page(content):
                         _LOGGER.warning("Received LOGIN page for %s - session has expired, re-authenticating", page)
 
-                        # Use the same locking mechanism as in connect() to prevent concurrent re-authentication
-                        if self.ip not in _auth_locks:
-                            _auth_locks[self.ip] = asyncio.Lock()
-
-                        async with _auth_locks[self.ip]:
-                            # Test session again in case another request just re-authenticated
-                            if await self._test_session():
-                                _LOGGER.debug("Session became valid while waiting for re-authentication lock")
-                            else:
-                                # Re-authenticate
-                                await self._authenticate()
+                        await self._recover_session()
 
                         # Retry the same request with new session
                         async with self.session.get(f"http://{self.ip}/{page}") as retry_resp:
@@ -1032,9 +630,6 @@ class XCCClient:
         fetched are kept: one slow page must not discard the whole poll.
         """
         import asyncio
-        import logging
-
-        _LOGGER = logging.getLogger(__name__)
 
         loop = asyncio.get_running_loop()
         deadline = None if total_timeout is None else loop.time() + total_timeout
@@ -1066,6 +661,12 @@ class XCCClient:
                 _LOGGER.warning("Request cancelled while fetching page %s (%d/%d)", page, i + 1, len(pages))
                 # Don't continue fetching if cancelled
                 raise
+            except XCCAuthError:
+                # Refused credentials are not a page error: the caller has to
+                # ask for new ones, not report missing pages.
+                raise
+            except XCCPageNotFound:
+                results[page] = PAGE_NOT_FOUND
             except asyncio.TimeoutError:
                 _LOGGER.warning("Timeout fetching page %s (%d/%d)", page, i + 1, len(pages))
                 results[page] = f"Error: Timeout"
@@ -1074,156 +675,57 @@ class XCCClient:
                 results[page] = f"Error: {e}"
         return results
 
-    def _extract_name_mapping_from_xml(self, xml_content: str) -> dict[str, str]:
-        """Extract the mapping of property names to internal NAME attributes from XML."""
-        import re
+    async def write_register(self, page: str, register: str, value: str) -> bool:
+        """POST ``{register: value}`` to the data page that publishes it.
 
-        name_mapping = {}
-
-        # Find all INPUT elements with P and NAME attributes (flexible attribute order)
-        # Use more flexible regex that handles any attribute order
-        input_pattern = r'<INPUT\s+([^>]+)>'
-        input_matches = re.findall(input_pattern, xml_content)
-
-        for attributes in input_matches:
-            # Extract P and NAME attributes from the attribute string
-            p_match = re.search(r'P="([^"]+)"', attributes)
-            name_match = re.search(r'NAME="([^"]+)"', attributes)
-
-            if p_match and name_match:
-                prop = p_match.group(1)
-                internal_name = name_match.group(1)
-                name_mapping[prop] = internal_name
-
-        return name_mapping
-
-
-
-    async def set_value(self, prop: str, value: str, internal_name: str | None = None) -> bool:
-        """Set a value on the XCC controller using the same approach as TUVMINIMALNI and other working entities.
-
-        Args:
-            prop: Property name (e.g., "TUVMINIMALNI", "SYSCONFIG-PAGE1-VISIBLE")
-            value: Value to set (e.g., "45", "1")
-            internal_name: Optional pre-resolved internal NAME (e.g., "__R44907.0_BOOL_i").
-                           If provided, skips the page fetch + NAME lookup.
+        ``page`` and ``register`` are what a poll read (``NAME`` of the
+        ``<INPUT>`` on that page). Returns False when the controller did not
+        take the write; never raises.
         """
-        import logging
-
-        _LOGGER = logging.getLogger(__name__)
-
+        url = f"http://{self.ip}/{page}"
         try:
-            _LOGGER.debug("🔧 Setting XCC property %s to value %s", prop, value)
+            # An expired session answers a write with HTTP 200 and the login
+            # page, so the status alone does not prove the write was accepted.
+            for attempt in range(2):
+                async with self.session.post(url, data={register: value}) as resp:
+                    status = resp.status
+                    body = (await resp.read()).decode("utf-8", errors="replace")
 
-            # Determine which page this property is on based on common patterns
-            prop_upper = prop.upper()
-            page_to_fetch = None
-
-            # Circuit-namespaced props (OKRUH<n>-*) resolve to that circuit's
-            # own data page; the page itself carries the prop under its bare
-            # TO-* name, so unqualify before the NAME lookup below.
-            lookup_prop, prop_circuit = unqualify_circuit_prop(prop)
-            if prop_circuit is not None:
-                group = 2 if re.fullmatch(r"TO-(?:POSUN|EK\d+[01])", lookup_prop.upper()) else 1
-                page_to_fetch = okruh_data_page(prop_circuit, group)
-                prop_upper = lookup_prop.upper()
-
-            # Only the verified weekly attenuation fields are writable PAGE
-            # aliases. Page names/identities remain read-only telemetry.
-            schedule = re.fullmatch(
-                r"PAGE-(OKRUH1\d+|TUV11)-(US-(?:MON|TUE|WED|THU|FRI|SAT|SUN)-T(?:ON|OFF)[12])",
-                prop_upper,
-            )
-            if schedule:
-                page_to_fetch = schedule.group(1) + ".XML"
-                lookup_prop = schedule.group(2)
-            elif prop_upper.startswith("PAGE-"):
-                return False
-
-            tuv_keywords = ["TUV", "DHW", "ZASOBNIK", "TEPLOTA", "TALT"]
-            if page_to_fetch is not None:
-                pass
-            elif prop_upper.startswith("SYSCONFIG-"):
-                page_to_fetch = "main.xml"
-            elif prop_upper.startswith("TSC-"):
-                page_to_fetch = "TUV11.XML"
-            elif re.fullmatch(r"TO-(?:POSUN|EK\d+[01])", prop_upper):
-                page_to_fetch = "OKRUH20.XML"
-            elif prop_upper.startswith(("TUVTEPLOTYPRIRUCNIMOHREVU-", "TUVTEPLOTYPRICASOVEMSPUSTENI-", "TUVTEPLOTYPRIKTP-", "TUVTPS-")):
-                page_to_fetch = "TUV13.XML"
-            elif any(tuv_word in prop_upper for tuv_word in tuv_keywords):
-                page_to_fetch = "TUV11.XML"
-            elif "SOCCURVE" in prop_upper:
-                # Only the SOCCURVE0..11 monthly setpoints live on FVESOC1.XML.
-                # Other FVE-SOCCONFIG-* props (SOCMODE, MANUALSOC) are inputs on
-                # FVE4.XML, so they must fall through to the generic FVE branch.
-                page_to_fetch = "FVESOC1.XML"
-            elif prop_upper.startswith("FVE-CONFIG-") or prop_upper.startswith("FVESTATS-"):
-                page_to_fetch = "FVEINV10.XML"
-            elif any(fve_word in prop_upper for fve_word in ["FVE", "SOLAR", "PV"]):
-                page_to_fetch = "FVE4.XML"
-            elif any(okruh_word in prop_upper for okruh_word in ["OKRUH", "CIRCUIT", "TO-"]):
-                page_to_fetch = "OKRUH10.XML"
-            elif any(biv_word in prop_upper for biv_word in ["BIV", "BIVALENCE"]):
-                page_to_fetch = "BIV1.XML"
-            else:
-                page_to_fetch = "STAVJED1.XML"
-
-            _LOGGER.debug("🎯 Using page %s for property %s", page_to_fetch, prop)
-
-            # If internal_name not provided, fetch page and look it up
-            if not internal_name:
-                page_content = await self.fetch_page(page_to_fetch)
-                name_mapping = self._extract_name_mapping_from_xml(page_content)
-                candidates = (lookup_prop,) if schedule else circuit_prop_candidates(prop)
-                internal_name = next(
-                    (name_mapping[p] for p in candidates if p in name_mapping), None
-                )
-
-            if not internal_name:
-                _LOGGER.error("❌ Could not find internal NAME for property %s in %s", prop, page_to_fetch)
-                return False
-
-            # Use the same simple approach as TUVMINIMALNI and other working entities
-            # POST the internal NAME to the data page with form-encoded data
-            url = f"http://{self.ip}/{page_to_fetch}"
-            data = {internal_name: value}
-
-            _LOGGER.debug("🔄 Setting %s=%s via POST to %s", internal_name, value, page_to_fetch)
-
-            async with self.session.post(url, data=data) as resp:
-                _LOGGER.debug("📡 POST response: status=%d", resp.status)
-
-                if resp.status == 200:
-                    _LOGGER.debug("✅ Successfully set XCC property %s to %s", prop, value)
-                    return True
-                else:
-                    _LOGGER.error("❌ POST failed with status %d", resp.status)
+                if status != 200:
+                    _LOGGER.error(
+                        "Write of %s on %s failed with HTTP %d", register, page, status
+                    )
                     return False
+                if not self._is_login_page(body):
+                    _LOGGER.debug("Wrote %s=%s on %s", register, value, page)
+                    return True
+                if attempt == 0:
+                    _LOGGER.warning(
+                        "Received LOGIN page writing %s on %s - session has expired, "
+                        "re-authenticating",
+                        register,
+                        page,
+                    )
+                    await self._recover_session()
 
-        except Exception as err:
-            _LOGGER.error("❌ Error setting XCC property %s to %s: %s", prop, value, err)
+            _LOGGER.error(
+                "Still receiving LOGIN page writing %s on %s after re-authentication",
+                register,
+                page,
+            )
             return False
-
-    async def close(self):
-        """Close the session."""
-        if self.session:
-            await self.session.close()
+        except Exception as err:
+            _LOGGER.error("Error writing %s=%s on %s: %s", register, value, page, err)
+            return False
 
 
 def parse_xml_entities(
     xml_content: str, page_name: str, entity_prefix: str = "xcc"
 ) -> list[dict]:
     """Parse XML content into entity data."""
-    import logging
-
-    _LOGGER = logging.getLogger(__name__)
 
     entities = []
 
-    # Non-zero for a secondary heating circuit's data page; its TO-* props get
-    # namespaced so they don't collide with circuit 0's.
-    circuit = circuit_from_okruh_page(page_name)
 
     _LOGGER.debug(
         "Parsing XML for page %s, content length: %d bytes", page_name, len(xml_content)
@@ -1264,11 +766,6 @@ def parse_xml_entities(
         for i, elem in enumerate(input_elements):
             prop = qualify_page_prop(elem.get("P"), page_name)
             value = elem.get("VALUE")
-            # This addition exposes curve editing, not floor-curing controls.
-            if page_name.upper().startswith("OKRUH2"):
-                bare_prop, _ = unqualify_circuit_prop(prop)
-                if not re.fullmatch(r"TO-(?:POSUN|EK\d+[01])", bare_prop or ""):
-                    continue
 
             # Only log first 3 elements once per function call to avoid spam (they're always the same)
             # Use a global variable since this is a standalone function

@@ -9,13 +9,16 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.test_circuit_namespacing import _entity_helpers as helpers
 
 
 def build_description(prop, unit, value, data_type, nested=False):
     source = Path(__file__).parents[1] / "custom_components/xcc/sensor.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
     namespace = {"PERCENTAGE": "%", "_LOGGER": logging.getLogger(__name__),
-                 "SensorEntityDescription": SimpleNamespace}
+                 "SensorEntityDescription": SimpleNamespace,
+                 "is_numeric_register": helpers.is_numeric_register,
+                 "register_scale": helpers.register_scale}
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             name = node.value.id
@@ -38,12 +41,12 @@ def build_description(prop, unit, value, data_type, nested=False):
                                   _get_friendly_name=lambda config, p: p)
     data = {
         "entity_id": "xcc_" + prop.lower(), "prop": prop, "state": value,
-        "attributes": {"data_type": data_type},
+        "attributes": {"data_type": data_type, "internal_name": "__R1_REAL_.1f" if data_type == "numeric" else "__R1_STRING_s"},
     }
     if nested:
         data = {"entity_id": data["entity_id"], "prop": prop,
                 "data": {"state": value, "attributes": data["attributes"]}}
-    return namespace["_create_entity_description"](None, coordinator, data)
+    return namespace["_create_entity_description"](SimpleNamespace(), coordinator, data)
 
 
 def test_registry_metadata_shape_keeps_numeric_protocol_type():

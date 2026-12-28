@@ -6,17 +6,23 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .const import DOMAIN
 from .control_helpers import clock_control, clock_value, schedule_name
-from .entity import XCCEntity
+from .entity import XCCEntity, async_add_discovered
 
 
 async def async_setup_entry(hass, config_entry, async_add_entities):
     """Use the already refreshed coordinator; no extra startup requests."""
     coordinator = hass.data[DOMAIN][config_entry.entry_id]
-    async_add_entities([
-        XCCTime(coordinator, key)
-        for key, metadata in coordinator.entities.items()
-        if clock_control(metadata)
-    ])
+    def candidates():
+        return {
+            key: metadata for key, metadata in coordinator.entities.items()
+            if clock_control(metadata)
+        }
+
+    async_add_discovered(
+        coordinator, config_entry, async_add_entities, candidates,
+        lambda coordinator, metadata: XCCTime(coordinator, metadata["entity_id"]),
+    )
+
 
 
 class XCCTime(XCCEntity, TimeEntity):

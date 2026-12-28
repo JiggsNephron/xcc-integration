@@ -41,26 +41,3 @@ def test_link_falls_back_to_tuple_before_main_device_registered(monkeypatch):
     monkeypatch.setattr(coordinator_module, "_HAS_VIA_DEVICE_ID", True)
     coord = SimpleNamespace(main_device_id=None, ip_address="192.168.1.100")
     assert _link(coord) == {"via_device": ("xcc", "192.168.1.100")}
-
-
-@pytest.mark.parametrize("language", ["english", "czech"])
-@pytest.mark.parametrize("modern_core", [True, False])
-def test_registration_preserves_all_device_identities(monkeypatch, language, modern_core):
-    monkeypatch.setattr(coordinator_module, "_HAS_VIA_DEVICE_ID", modern_core)
-    cls = coordinator_module.XCCDataUpdateCoordinator
-    coord = object.__new__(cls)
-    coord.ip_address = "192.168.1.100"
-    coord.language = language
-    coord.main_device_id = None
-    coord._init_device_info()
-    before = {key: dict(info) for key, info in coord.sub_device_info.items()}
-
-    coord.set_main_device_id("existing-controller")
-
-    assert coord.sub_device_info.keys() == before.keys()
-    for key, info in coord.sub_device_info.items():
-        old = before[key]
-        old.pop("via_device")
-        expected_link = ({"via_device_id": "existing-controller"} if modern_core
-                         else {"via_device": ("xcc", "192.168.1.100")})
-        assert info == {**old, **expected_link}

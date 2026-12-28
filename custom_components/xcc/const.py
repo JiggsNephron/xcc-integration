@@ -8,6 +8,9 @@ from typing import Final
 
 # Integration domain
 DOMAIN: Final = "xcc"
+CONF_MODBUS_ENABLED: Final = "modbus_enabled"
+CONF_MODBUS_SCAN_INTERVAL: Final = "modbus_scan_interval"
+DEFAULT_MODBUS_SCAN_INTERVAL: Final = 15
 
 
 def get_version() -> str:
@@ -32,9 +35,12 @@ CONF_SCAN_INTERVAL: Final = "scan_interval"
 CONF_ENTITY_TYPE: Final = "entity_type"
 CONF_LANGUAGE: Final = "language"
 CONF_REGENERATE_ENTITY_IDS: Final = "regenerate_entity_ids"
-CONF_MODBUS_ENABLED: Final = "modbus_enabled"
-CONF_MODBUS_SCAN_INTERVAL: Final = "modbus_scan_interval"
-DEFAULT_MODBUS_SCAN_INTERVAL: Final = 15
+# Menu addresses (pages.py): pages read although the controller reports them
+# unused, and pages not read although it reports them in use.
+CONF_ENABLED_PAGES: Final = "enabled_pages"
+CONF_DISABLED_PAGES: Final = "disabled_pages"
+# One-shot: the page choice changed, remove the entities of pages not read.
+CONF_CLEAN_UP_ENTITIES: Final = "clean_up_entities"
 
 # Default values
 DEFAULT_USERNAME: Final = "xcc"
@@ -82,41 +88,16 @@ PLATFORMS: Final = [
     "number",
     "select",
     "climate",
-    "time",
 ]
 
 # XCC specific constants
 # Descriptor files (only fetched once during setup)
-XCC_DESCRIPTOR_PAGES: Final = [
-    "stavjed.xml",  # Status descriptor
-    "okruh.xml",  # Heating circuits descriptor
-    "tuv1.xml",  # Hot water descriptor
-    "biv.xml",  # Bivalent heating descriptor
-    "fve.xml",  # Photovoltaics descriptor
-    "fveinv.xml",  # PV Inverter descriptor
-    "spot.xml",  # Spot pricing descriptor
-    "fvesoc.xml",  # PV battery SOC-curve descriptor (not referenced from main.xml)
-    # Note: nast.xml (Heat pump settings) descriptor is added dynamically if accessible
+DEFAULT_MENU_PAGES: Final = [
+    "okruh.xml?page=0",
+    "tuv1.xml",
+    "biv.xml",
+    "fve.xml",
 ]
-
-# Data files (fetched on every update)
-XCC_DATA_PAGES: Final = [
-    "STAVJED1.XML",  # Heat pump unit status
-    "STATUS.XML",   # Main-page status summary (31 fields not present in STAVJED1.XML)
-    "OKRUH10.XML",  # Heating circuits data
-    "TUV11.XML",  # Hot water data
-    "BIV1.XML",  # Bivalent heating data
-    "FVE4.XML",  # Photovoltaics data
-    "FVEINV10.XML",  # PV Inverter data
-    "SPOT1.XML",  # Spot pricing data
-    "FVESOC1.XML",  # PV battery SOC-curve data (not referenced from main.xml)
-    # Note: NAST1/2/3.XML (Heat pump settings) data pages are added dynamically
-    # if accessible. NAST.XML is not a data page — the controller echoes the
-    # nast.xml descriptor back for it, so it carries no values.
-]
-
-# Legacy combined list (for backward compatibility)
-XCC_PAGES: Final = XCC_DESCRIPTOR_PAGES + XCC_DATA_PAGES
 
 # Entity types mapping
 ENTITY_TYPE_MAPPING: Final = {
@@ -240,20 +221,19 @@ STATUS_XML_DESCRIPTOR: dict = {
         "writable": False,
     },
 }
-# SOBEH0–9: circulation-pump run/visibility flags rendered as icon-only switchGo
-# elements under the "Circulation pumps" heading in TRANSF.XSL. No per-index
-# text labels exist in the XSL, so retain the controller's zero-based numbering.
+# SOBEH0–9: per-circuit run/visibility flags rendered as icon-only switchGo elements in
+# TRANSF.XSL — no per-index text labels exist in the XSL, names follow XCC convention.
 for _i in range(10):
     STATUS_XML_DESCRIPTOR[f"SOBEH{_i}RUN"] = {
-        "friendly_name": f"Oběhové čerpadlo {_i} běží",
-        "friendly_name_en": f"Circulation pump {_i} running",
+        "friendly_name": f"Oběh {_i} běží",
+        "friendly_name_en": f"Circuit {_i} running",
         "unit": "",
         "entity_type": "binary_sensor",
         "writable": False,
     }
     STATUS_XML_DESCRIPTOR[f"SOBEH{_i}VIS"] = {
-        "friendly_name": f"Oběhové čerpadlo {_i} dostupné",
-        "friendly_name_en": f"Circulation pump {_i} available",
+        "friendly_name": f"Oběh {_i} aktivní",
+        "friendly_name_en": f"Circuit {_i} active",
         "unit": "",
         "entity_type": "binary_sensor",
         "writable": False,
@@ -291,24 +271,6 @@ HIDDEN_SWITCHES: dict = {
 # Like HIDDEN_SWITCHES, these entries OVERRIDE the type inferred from the _BOOL_i register
 # suffix so the entity appears as a binary_sensor instead of a switch.
 HIDDEN_BINARY_SENSORS: dict = {
-    # Confirmed indicator-only properties in the controller descriptors. A BOOL
-    # register address is not evidence that a status is a user-facing control.
-    **{
-        prop: {
-            "friendly_name_en": name,
-            "unit": "",
-            "entity_type": "binary_sensor",
-            "writable": False,
-            "device_class": "running",
-        }
-        for prop, name in {
-            "TCRVYSTUP": "DHW circulation running",
-            "BIVALENCE": "Auxiliary source active",
-            "ALTERNATIVNIREZIMAKTIVNI": "Alternative mode active",
-            "TO-NATOP-STAT-RUN": "Slow heating up active",
-            "TUVEXTERNIVYSTUP": "DHW external heating active",
-        }.items()
-    },
     # Consumption-prioritizer "active" flags (BLOKYSPOTREBY = consumption block)
     # Each consumer has a -OK flag that turns 1 when the HP is currently serving it.
     # All six share the same semantics and are named systematically as
@@ -343,17 +305,6 @@ HIDDEN_BINARY_SENSORS: dict = {
     "BLOKYSPOTREBY3-OK": {
         "friendly_name": "TČ ohřívá TUV",
         "friendly_name_en": "HP heating DHW",
-        "unit": "",
-        "entity_type": "binary_sensor",
-        "writable": False,
-        "device_class": "running",
-    },
-    # Active sanitation output. The controller publishes this as a BOOL input,
-    # but it reports whether the DHW sanitation cycle is currently running; it
-    # is not the user-facing sanitation enable switch (TSC-POVOLENI).
-    "TUVSANITACEVYSTUP": {
-        "friendly_name": "Sanitace TUV aktivní",
-        "friendly_name_en": "DHW sanitation active",
         "unit": "",
         "entity_type": "binary_sensor",
         "writable": False,
@@ -418,18 +369,43 @@ HIDDEN_BINARY_SENSORS: dict = {
         "entity_type": "binary_sensor",
         "writable": False,
     },
+    # Block status indicators: each is the `prop` of a descriptor <block> (the
+    # block's run icon), never an input element, so nothing in the web UI writes it.
+    "TUVSANITACEVYSTUP": {
+        "friendly_name": "Sanitace TUV běží",
+        "friendly_name_en": "DHW sanitation active",
+        "unit": "",
+        "entity_type": "binary_sensor",
+        "writable": False,
+        "device_class": "running",
+    },
+    "TCRVYSTUP": {
+        "friendly_name": "Cirkulace TUV běží",
+        "friendly_name_en": "DHW circulation running",
+        "unit": "",
+        "entity_type": "binary_sensor",
+        "writable": False,
+        "device_class": "running",
+    },
+    "BIVALENCE": {
+        "friendly_name": "Bivalentní zdroj aktivní",
+        "friendly_name_en": "Auxiliary source active",
+        "unit": "",
+        "entity_type": "binary_sensor",
+        "writable": False,
+        "device_class": "running",
+    },
+    "ALTERNATIVNIREZIMAKTIVNI": {
+        "friendly_name": "Alternativní režim aktivní",
+        "friendly_name_en": "Alternative mode active",
+        "unit": "",
+        "entity_type": "binary_sensor",
+        "writable": False,
+        "device_class": "running",
+    },
 }
 
-# English names for fields whose controller descriptor only provides Czech text.
-# These are applied after descriptor parsing without replacing type, unit, range,
-# options, or writeability metadata discovered from the controller.
 ENGLISH_NAME_OVERRIDES: dict[str, dict[str, str]] = {
-    # Common data-page fields have no descriptor labels, so the raw Czech
-    # register names otherwise leak into English entity names.
-    "SCAS": {"friendly_name_en": "Controller date and time"},
-    "SCHYBA": {"friendly_name_en": "Controller error code"},
-    "SNAZEV1": {"friendly_name_en": "Controller name"},
-    "SNAZEV2": {"friendly_name_en": "Installation name"},
     # The heating-circuit descriptor translates the individual column labels
     # but omits text_en for the parent row ("Přetápění z FVE").  Supply complete
     # names so English mode never combines that Czech prefix with English text.
@@ -495,17 +471,181 @@ for _slot in range(3):
         "friendly_name_en": f"Backup slot {_slot + 1} date"
     }
 
+# Room zones (mzona.xml, shared by every MZONA1<n>.XML). Keyed by the page's
+# own prop; the MZONA<n>-* entities inherit these through the twin lookup.
+# Only what the descriptor gets wrong or leaves out:
+#   * the two block indicators are status outputs, not switches
+#   * the row switch is labelled "Heating circuit switch" in English
+#   * HYSTEREZE shares the requested-temperature row and is hidden by a
+#     visibility condition, so the parser never describes it
+#   * the remaining temperature differences carry no unit
+MZONA_DESCRIPTOR: dict = {
+    "MULTIZONOVEOVLADANISTATS-ZONA-OK": {
+        "friendly_name": "Zóna aktivní",
+        "friendly_name_en": "Zone active",
+        "unit": "",
+        "entity_type": "binary_sensor",
+        "writable": False,
+        "device_class": "running",
+    },
+    "MULTIZONOVEOVLADANISTATS-ZONA-UTLUM": {
+        "friendly_name": "Zóna v útlumu",
+        "friendly_name_en": "Zone in attenuation",
+        "unit": "",
+        "entity_type": "binary_sensor",
+        "writable": False,
+        "device_class": "running",
+    },
+    "MULTIZONOVEOVLADANI-ZONA-POVOLENI": {
+        "friendly_name": "Vypínač zóny",
+        "friendly_name_en": "Zone switch",
+        "unit": "",
+        "entity_type": "switch",
+        "writable": True,
+    },
+    "MULTIZONOVEOVLADANI-ZONA-HYSTEREZE": {
+        "friendly_name": "Hystereze teploty prostoru",
+        "friendly_name_en": "Room temperature hysteresis",
+        "entity_type": "number",
+        "data_type": "real",
+        "min": None,
+        "max": None,
+        "step": None,
+        "unit": "°C",
+        "unit_en": "°C",
+        "device_class": "temperature",
+        "writable": True,
+    },
+    "MULTIZONOVEOVLADANI-ZONA-HYSTEREZEPREPNUTIREZIMU": {
+        "friendly_name": "Hystereze přepnutí režimu",
+        "friendly_name_en": "Mode change hysteresis",
+        "entity_type": "number",
+        "data_type": "real",
+        "min": None,
+        "max": None,
+        "step": None,
+        "unit": "°C",
+        "unit_en": "°C",
+        "device_class": "temperature",
+        "writable": True,
+    },
+    "MULTIZONOVEOVLADANI-ZONA-UTLUM": {
+        "friendly_name": "Útlum o",
+        "friendly_name_en": "Attenuation by",
+        "entity_type": "number",
+        "data_type": "real",
+        "min": None,
+        "max": None,
+        "step": None,
+        "unit": "°C",
+        "unit_en": "°C",
+        "device_class": "temperature",
+        "writable": True,
+    },
+}
+
+# Props a descriptor offers as a control that must stay read-only in HA.
+READ_ONLY_PINS: dict = {
+    # nast.xml puts nine buttons on this one register: save, load and delete
+    # for each of three settings backups, told apart only by the value written.
+    # One entity cannot stand for nine actions, and a wrong value overwrites or
+    # deletes the heat pump's settings.
+    "FLASH-READWRITE": {
+        "friendly_name": "Záloha nastavení - příkaz",
+        "friendly_name_en": "Settings backup command",
+        "unit": "",
+        "entity_type": "sensor",
+        "writable": False,
+    },
+}
+
 # Single descriptor-override table consumed by the coordinator at descriptor-load time.
 # Sources are grouped above purely for readability; semantically all entries replace any
 # config inferred from descriptor XML or from the _BOOL_i register suffix:
 #   * STATUS_XML_DESCRIPTOR  — metadata for STATUS.XML (no paired descriptor file)
 #   * HIDDEN_SWITCHES        — promotes hidden _BOOL_i fields to writable switches
 #   * HIDDEN_BINARY_SENSORS  — pins read-only _BOOL_i status fields as binary_sensor
-#   * ENGLISH_NAME_OVERRIDES — supplies names omitted by controller descriptors
-# Add new manual overrides to whichever source dict fits the intent.
+#   * MZONA_DESCRIPTOR       — fixes for the shared room-zone descriptor
+#   * READ_ONLY_PINS         — controls that must not be offered in HA
+#   * HEADER_DESCRIPTOR      — the status line every data page starts with
+# Add new manual overrides to whichever of the source dicts fits the intent.
+# Every data page starts with the same status line; no descriptor describes it.
+# These belong to the controller itself, not to whichever page is read first.
+MAIN_DEVICE: Final = "CONTROLLER"
+HEADER_DESCRIPTOR: dict = {
+    "SVENKU": {
+        "friendly_name": "Venkovní teplota",
+        "friendly_name_en": "Outside temperature",
+        "unit": "°C",
+        "entity_type": "sensor",
+        "writable": False,
+        "device": MAIN_DEVICE,
+    },
+    "SCAS": {
+        "friendly_name": "Čas regulátoru",
+        "friendly_name_en": "Controller time",
+        "unit": "",
+        "entity_type": "sensor",
+        "data_type": "datetime",
+        "writable": False,
+        "device": MAIN_DEVICE,
+    },
+    "SCHYBA": {
+        "friendly_name": "Kód chyby",
+        "friendly_name_en": "Error code",
+        "unit": "",
+        "entity_type": "sensor",
+        "writable": False,
+        "device": MAIN_DEVICE,
+    },
+    "SNAZEV1": {
+        "friendly_name": "Typ jednotky",
+        "friendly_name_en": "Unit model",
+        "unit": "",
+        "entity_type": "sensor",
+        "data_type": "string",
+        "writable": False,
+        "device": MAIN_DEVICE,
+    },
+    "SNAZEV2": {
+        "friendly_name": "Název instalace",
+        "friendly_name_en": "Installation name",
+        "unit": "",
+        "entity_type": "sensor",
+        "data_type": "string",
+        "writable": False,
+        "device": MAIN_DEVICE,
+    },
+}
+
 DESCRIPTOR_OVERRIDES: dict = {
+    **HEADER_DESCRIPTOR,
     **STATUS_XML_DESCRIPTOR,
     **HIDDEN_SWITCHES,
     **HIDDEN_BINARY_SENSORS,
-    **ENGLISH_NAME_OVERRIDES,
+    **MZONA_DESCRIPTOR,
+    **READ_ONLY_PINS,
 }
+
+# Preserve the fork's established read-only status domains.
+DESCRIPTOR_OVERRIDES.update({
+    "TO-NATOP-STAT-RUN": {
+        "friendly_name_en": "Slow heating up active", "unit": "",
+        "entity_type": "binary_sensor", "writable": False, "device_class": "running",
+    },
+    "TUVEXTERNIVYSTUP": {
+        "friendly_name_en": "DHW external heating active", "unit": "",
+        "entity_type": "binary_sensor", "writable": False, "device_class": "running",
+    },
+})
+
+# Retain the fork's established labels for shared headers and pump diagnostics.
+ENGLISH_NAME_OVERRIDES.update({
+    "SCAS": {"friendly_name_en": "Controller date and time"},
+    "SCHYBA": {"friendly_name_en": "Controller error code"},
+    "SNAZEV1": {"friendly_name_en": "Controller name"},
+    "SNAZEV2": {"friendly_name_en": "Installation name"},
+})
+for _index in range(10):
+    STATUS_XML_DESCRIPTOR[f"SOBEH{_index}RUN"]["friendly_name_en"] = f"Circulation pump {_index} running"
+    STATUS_XML_DESCRIPTOR[f"SOBEH{_index}VIS"]["friendly_name_en"] = f"Circulation pump {_index} available"

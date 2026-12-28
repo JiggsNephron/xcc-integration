@@ -43,7 +43,8 @@ def test_page_order_is_stable_and_both_discovery_paths_use_it():
         assert client_module.ordered_unique_pages(pages) == expected
     source = (SAMPLE_DIR.parent.parent / "custom_components/xcc/xcc_client.py").read_text(encoding="utf-8")
     assert "list(set(data_pages))" not in source
-    assert source.count("ordered_unique_pages(data_pages)") == 2
+    coordinator = (SAMPLE_DIR.parent.parent / "custom_components/xcc/coordinator.py").read_text(encoding="utf-8")
+    assert "ordered_unique_pages(list(parsed))" in coordinator
 
 
 def test_capture_all_local_fields_survive_with_existing_schedule_ids():
@@ -103,18 +104,25 @@ def test_new_local_feature_names_use_correct_circuit_and_fallback():
     ("OKRUH1-EK01", "TO-EK01", "OKRUH21.XML"),
 ])
 async def test_native_register_write_routing_keeps_fork_controls(prop, base, page):
+    from tests.test_circuit_namespacing import _value_writer
+    register = "__R100_REAL_.1f"
+    raw = client_module.parse_xml_entities(
+        f'<ROOT><INPUT P="{base}" NAME="{register}" VALUE="1"/></ROOT>', page)
+    _, metadata = helpers.process_entities(raw, {}, "english")
+    key = "xcc_" + helpers.format_entity_id_suffix(prop)
+    target = _value_writer.resolve_write_target(key, metadata)
+    assert (target.page, target.register) == (page, register)
     client = client_module.XCCClient("192.168.1.100")
-    client.fetch_page = AsyncMock(return_value=f'<ROOT><INPUT P="{base}" NAME="__R100_REAL_r1" VALUE="1"/></ROOT>')
     response = MagicMock(status=200)
-    cm = MagicMock()
-    cm.__aenter__ = AsyncMock(return_value=response)
-    cm.__aexit__ = AsyncMock(return_value=False)
+    response.read = AsyncMock(return_value=b"<ok/>")
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=response)
+    context.__aexit__ = AsyncMock(return_value=False)
     client.session = MagicMock()
-    client.session.post.return_value = cm
-    assert await client.set_value(prop, "2")
-    client.fetch_page.assert_awaited_once_with(page)
-    assert client.session.post.call_args.args == (f"http://192.168.1.100/{page}",)
-    assert client.session.post.call_args.kwargs["data"] == {"__R100_REAL_r1": "2"}
+    client.session.post.return_value = context
+    assert await client.write_register(target.page, target.register, "2")
+    client.session.post.assert_called_once_with(
+        f"http://192.168.1.100/{page}", data={register: "2"})
 
 
 def test_post_release_version_and_tag_order():

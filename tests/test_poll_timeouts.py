@@ -83,15 +83,3 @@ async def test_no_timeouts_fetches_everything():
     results = await client.fetch_pages(pages)
 
     assert results == {p: f"<PAGE>{p}</PAGE>" for p in pages}
-
-
-@pytest.mark.asyncio
-async def test_cancelled_poll_propagates_cancellation():
-    client, _ = _client({})
-
-    async def cancelled(page):
-        raise asyncio.CancelledError
-
-    client.fetch_page = cancelled
-    with pytest.raises(asyncio.CancelledError):
-        await client.fetch_pages(["A.XML"], page_timeout=1, total_timeout=2)

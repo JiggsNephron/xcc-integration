@@ -19,8 +19,23 @@
           "username": "Uživatelské jméno pro XCC regulátor (výchozí: xcc)",
           "password": "Heslo pro XCC regulátor (výchozí: xcc)",
           "scan_interval": "Jak často aktualizovat data z regulátoru v sekundách (10-3600, výchozí: 120)",
-          "language": "Jazyk použitý pro názvy entit a volitelné možnosti",
+          "language": "Jazyk názvů entit a voleb výběrů: angličtina nebo čeština. Později jej lze změnit v Konfiguraci.",
           "regenerate_entity_ids": "Nechte nezaškrtnuté, aby se při opětovném přidání integrace zachovala stávající ID entit a jejich historie. Zaškrtněte jen pokud chcete zastaralá ID s IP adresou (např. sensor.stav_jednotky_192_168_0_50_*) přepsat na kanonický tvar xcc_* — přejmenovaným entitám se tím resetuje historie."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Znovu se přihlaste k XCC regulátoru",
+        "description": "Regulátor na adrese {ip_address} odmítl uložené uživatelské jméno nebo heslo.",
+        "data": {
+          "username": "Uživatelské jméno",
+          "password": "Heslo"
+        }
+      },
+      "pages": {
+        "title": "Stránky ke čtení",
+        "description": "Nabídka regulátoru. Stránky, které regulátor hlásí jako používané, jsou zaškrtnuté. Každá zaškrtnutá stránka se čte při každém dotazu a dostane své entity; nezaškrtnuté se přeskočí. Výběr lze později změnit v Konfiguraci.",
+        "data": {
+          "pages": "Stránky"
         }
       }
     },
@@ -31,7 +46,8 @@
       "unknown": "Během nastavení došlo k neočekávané chybě."
     },
     "abort": {
-      "already_configured": "Tento XCC regulátor je již nakonfigurován."
+      "already_configured": "Tento XCC regulátor je již nakonfigurován.",
+      "reauth_successful": "Přihlašovací údaje byly aktualizovány."
     }
   },
   "options": {
@@ -42,12 +58,18 @@
         "data": {
           "scan_interval": "Interval skenování (sekundy)",
           "regenerate_entity_ids": "Přegenerovat ID entit při příštím načtení",
+          "pages": "Stránky ke čtení",
+          "language": "Jazyk",
           "modbus_enabled": "Povolit telemetrii Modbus pouze pro čtení",
           "modbus_scan_interval": "Interval čtení Modbus (sekundy)"
         },
         "data_description": {
           "scan_interval": "Jak často aktualizovat data z regulátoru v sekundách (10-3600, výchozí: 120)",
-          "regenerate_entity_ids": "Přejmenuje zastaralá ID entit (např. obsahující IP adresu regulátoru) na kanonický tvar xcc_<název> a zahodí duplicity. Provede se jednou při příštím načtení; přepínač se poté automaticky vypne. Upozornění: historie v recorderu je vázaná na entity_id, takže přejmenované entity začnou s prázdnou historií."
+          "regenerate_entity_ids": "Přejmenuje zastaralá ID entit (např. obsahující IP adresu regulátoru) na kanonický tvar xcc_<název> a zahodí duplicity. Provede se jednou při příštím načtení; přepínač se poté automaticky vypne. Upozornění: historie v recorderu je vázaná na entity_id, takže přejmenované entity začnou s prázdnou historií.",
+          "pages": "Stránky z nabídky regulátoru, které se čtou a dostanou entity. Stránky, které regulátor hlásí jako používané, jsou zaškrtnuté. Odškrtnutím stránky se její entity při novém načtení odeberou; po opětovném zaškrtnutí se vrátí se stejnými ID.",
+          "language": "Jazyk názvů entit a voleb výběrů. ID entit se nemění. Volby výběrů ano: automatizace, která nastavuje výběr anglickým textem, potřebuje po přepnutí na češtinu český text a naopak.",
+          "modbus_enabled": "Volitelné měření pouze pro čtení; používá samostatné sériové spojení Modbus TCP.",
+          "modbus_scan_interval": "Interval měření Modbus v sekundách (nejméně 10)."
         }
       }
     }

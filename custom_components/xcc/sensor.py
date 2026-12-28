@@ -28,8 +28,12 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
 from .coordinator import XCCDataUpdateCoordinator
-from .entity_helpers import format_entity_id_suffix
-from .entity import XCCEntity
+from .entity_helpers import (
+    format_entity_id_suffix,
+    is_numeric_register,
+    register_scale,
+)
+from .entity import XCCEntity, async_add_discovered
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,7 +67,6 @@ DEVICE_CLASS_MAPPING = {
     UnitOfFrequency.HERTZ: SensorDeviceClass.FREQUENCY,
     UnitOfPressure.BAR: SensorDeviceClass.PRESSURE,
     "Pa": SensorDeviceClass.PRESSURE,  # Pascal not available in this HA version
-    PERCENTAGE: None,  # A percentage alone does not imply electrical power factor.
 }
 
 # State class mapping
@@ -83,8 +86,9 @@ async def async_setup_entry(
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up XCC sensor entities from a config entry."""
-    coordinator = hass.data[DOMAIN][config_entry.entry_id]
+    """Set up XCC sensor entities, now and as later polls bring new pages."""
+    coordinator: XCCDataUpdateCoordinator = hass.data[DOMAIN][config_entry.entry_id]
+
     if coordinator.modbus_coordinator is not None:
         from .modbus_sensor import SENSORS, XCCModbusSensor
 
@@ -93,131 +97,22 @@ async def async_setup_entry(
             for description in SENSORS
         ])
 
+    # Dynamic discovery also handles an initially unavailable web endpoint;
+    # it never recreates or interrupts independently polling Modbus sensors.
     async def add_web_sensors():
-        if getattr(coordinator, "web_sensors_added", False):
-            return
-        await async_setup_web_sensors(hass, config_entry, async_add_entities)
-        coordinator.web_sensors_added = True
+        return None
 
     coordinator.async_add_web_sensors = add_web_sensors
-    if coordinator.web_ready:
-        await add_web_sensors()
 
+    def candidates() -> dict[str, dict[str, Any]]:
+        return {
+            key: metadata for key, metadata in coordinator.entities.items()
+            if metadata["type"] == "sensor" or metadata.get("legacy_sensor")
+        }
 
-async def async_setup_web_sensors(hass, config_entry, async_add_entities):
-    """Discover web sensors now, or after an independently retried web startup."""
-    _LOGGER.debug("Setting up XCC sensor platform")
-    coordinator: XCCDataUpdateCoordinator = hass.data[DOMAIN][config_entry.entry_id]
-
-    # NEVER call async_config_entry_first_refresh() here — __init__ already ran it
-    # before forwarding platforms. A second refresh re-fetches every page and, if it
-    # races the per-page timeout (e.g. slow FVESOC1.XML), raises ConfigEntryNotReady
-    # from within this forwarded platform, leaving sensor entities unregistered
-    # (stuck "unavailable"). Read the already-loaded coordinator.data directly.
-    _LOGGER.debug(
-        "Coordinator data keys: %s",
-        list(coordinator.data.keys()) if coordinator.data else "No data",
+    async_add_discovered(
+        coordinator, config_entry, async_add_entities, candidates, XCCSensor
     )
-
-    # Create sensor entities from the sensors data structure
-    sensors = []
-
-    # Detailed logging of coordinator data structure
-    _LOGGER.debug("=== SENSOR PLATFORM SETUP DEBUG ===")
-    _LOGGER.debug("Coordinator data type: %s", type(coordinator.data))
-    _LOGGER.debug(
-        "Coordinator data keys: %s",
-        list(coordinator.data.keys()) if coordinator.data else "No data",
-    )
-
-    if coordinator.data:
-        for key, value in coordinator.data.items():
-            if isinstance(value, dict):
-                _LOGGER.debug("Data[%s]: %d items", key, len(value))
-            else:
-                _LOGGER.debug("Data[%s]: %s", key, type(value))
-
-    sensor_entities = coordinator.get_entities_by_type("sensor")
-    _LOGGER.debug(
-        "Found %d sensor entities in coordinator.get_entities_by_type('sensor')",
-        len(sensor_entities),
-    )
-
-    # Also check the coordinator data structure directly
-    sensors_in_data = coordinator.data.get("sensors", {})
-    _LOGGER.debug(
-        "Found %d sensors in coordinator.data['sensors']", len(sensors_in_data)
-    )
-
-    if not sensor_entities and not sensors_in_data:
-        _LOGGER.warning(
-            "No sensor entities found! Checking alternative data structures..."
-        )
-        # Check if entities are stored differently
-        entities_list = coordinator.data.get("entities", [])
-        _LOGGER.debug(
-            "Found %d entities in coordinator.data['entities']", len(entities_list)
-        )
-
-        # Try to find sensors in the entities list
-        sensor_count = 0
-        for entity in entities_list:
-            entity_type = entity.get("type", "unknown")
-            if entity_type == "sensor":
-                sensor_count += 1
-        _LOGGER.debug("Found %d sensor-type entities in entities list", sensor_count)
-
-    # Use sensors from coordinator.data if available, otherwise use get_entities_by_type
-    if sensors_in_data and not sensor_entities:
-        _LOGGER.debug(
-            "Using sensors from coordinator.data['sensors'] instead of get_entities_by_type"
-        )
-        # Convert the data structure to match what the sensor creation expects
-        sensor_entities = {}
-        for entity_id, state_data in sensors_in_data.items():
-            sensor_entities[entity_id] = state_data
-        _LOGGER.debug("Converted %d sensors from coordinator data", len(sensor_entities))
-
-    for entity_id, entity_data in sensor_entities.items():
-        try:
-            # IMPORTANT: Ensure entity_data has entity_id key for sensor initialization
-            # The entity_id comes from the dictionary key, but the sensor expects it in the data
-            if isinstance(entity_data, dict) and "entity_id" not in entity_data:
-                entity_data = dict(
-                    entity_data
-                )  # Make a copy to avoid modifying original
-                entity_data["entity_id"] = entity_id
-
-            sensor = XCCSensor(coordinator, entity_data)
-            sensors.append(sensor)
-
-            # Log sensor creation with key details in a single line
-            _LOGGER.debug(
-                "✅ Sensor: %s | ID:%s | Class:%s/%s | Unit:%s | Value:%s",
-                getattr(sensor, "name", "unknown"),
-                entity_id.split('.')[-1] if '.' in entity_id else entity_id,
-                getattr(sensor, "device_class", "none") or "none",
-                getattr(sensor, "state_class", "none") or "none",
-                getattr(sensor, "native_unit_of_measurement", "none") or "none",
-                entity_data.get("state", "N/A")
-            )
-        except Exception as err:
-            # Use locals().get() to safely access entity_id in case it's not defined
-            entity_id_safe = locals().get('entity_id', 'unknown')
-            _LOGGER.error("❌ Failed to create sensor for %s: %s", entity_id_safe, err)
-            import traceback
-
-            _LOGGER.error("Full traceback: %s", traceback.format_exc())
-
-    _LOGGER.debug("=== SENSOR CREATION SUMMARY ===")
-    _LOGGER.debug("Total sensors created: %d", len(sensors))
-
-    if sensors:
-        async_add_entities(sensors)
-        _LOGGER.info("✅ Added %d XCC sensor entities to Home Assistant", len(sensors))
-    else:
-        _LOGGER.error("❌ NO SENSORS CREATED - This is the problem!")
-        _LOGGER.error("Coordinator data structure: %s", coordinator.data)
 
 
 class XCCSensor(XCCEntity, SensorEntity):
@@ -276,13 +171,6 @@ class XCCSensor(XCCEntity, SensorEntity):
         entity_data: dict[str, Any],
     ) -> SensorEntityDescription:
         """Create entity description for the sensor."""
-        # get_entities_by_type returns registry metadata, whereas the fallback
-        # platform path supplies processed state data. Preserve raw type hints
-        # in both shapes before deriving numeric metadata.
-        if "data" in entity_data:
-            raw = entity_data.get("data", {})
-            entity_data = {**entity_data, "attributes": raw.get("attributes", {}),
-                           "state": raw.get("state")}
         entity_id = entity_data.get("entity_id", "")
         prop = entity_data.get("prop", "").upper()
 
@@ -290,7 +178,7 @@ class XCCSensor(XCCEntity, SensorEntity):
         entity_config = coordinator.get_entity_config(prop)
 
         # Get unit from descriptor or entity data
-        xcc_unit = entity_config.get("unit", entity_data.get("unit", ""))
+        xcc_unit = entity_config.get("unit") or entity_data.get("unit", "")
         ha_unit = UNIT_MAPPING.get(xcc_unit, xcc_unit) if xcc_unit else None
 
         # A numeric unit forces HA to coerce the state to float, so a non-numeric
@@ -299,12 +187,13 @@ class XCCSensor(XCCEntity, SensorEntity):
         # inherit a bogus unit from the CAS->h descriptor heuristic. Strip the unit
         # for non-numeric fields so they render as plain string sensors. Belt to the
         # descriptor-level fix — this also catches data-only fields like SCAS.
-        resolved_data_type = str(
-            entity_data.get("attributes", {}).get("data_type")
-            or entity_config.get("data_type")
-            or ""
-        ).lower()
-        if resolved_data_type in ("datetime", "date", "time", "string", "bool", "boolean"):
+        # The coordinator's metadata nests the parsed entity under "data".
+        raw_attributes = (entity_data.get("data") or entity_data).get("attributes") or {}
+        data_types = {
+            str(raw_attributes.get("data_type") or "").lower(),
+            str(entity_config.get("data_type") or "").lower(),
+        }
+        if data_types & {"datetime", "date", "time", "string", "boolean", "bool", "enum"}:
             ha_unit = None
 
         # Determine device class - prioritize descriptor information
@@ -332,11 +221,6 @@ class XCCSensor(XCCEntity, SensorEntity):
             )
 
         # Second, try unit-based device class
-        elif ha_unit == PERCENTAGE:
-            # Humidity is a physical percentage; HP demand/limits are not power
-            # factor. Leave other percentages unclassified without proof.
-            if "VLHKOST" in prop or "HUMIDITY" in prop:
-                device_class = SensorDeviceClass.HUMIDITY
         elif ha_unit in DEVICE_CLASS_MAPPING:
             device_class = DEVICE_CLASS_MAPPING[ha_unit]
             _LOGGER.debug(
@@ -345,133 +229,25 @@ class XCCSensor(XCCEntity, SensorEntity):
                 ha_unit,
                 device_class,
             )
-        elif ha_unit:
-            # Fallback: Try to determine device class from field name patterns
-            field_name_lower = entity_id.lower()
-            if "temp" in field_name_lower or "teplota" in field_name_lower:
-                device_class = SensorDeviceClass.TEMPERATURE
-            elif "power" in field_name_lower or "vykon" in field_name_lower:
-                device_class = SensorDeviceClass.POWER
-            elif "energy" in field_name_lower or "energie" in field_name_lower:
-                device_class = SensorDeviceClass.ENERGY
-            elif "voltage" in field_name_lower or "napeti" in field_name_lower:
-                device_class = SensorDeviceClass.VOLTAGE
-            elif "current" in field_name_lower or "proud" in field_name_lower:
-                device_class = SensorDeviceClass.CURRENT
-            elif "pressure" in field_name_lower or "tlak" in field_name_lower:
-                device_class = SensorDeviceClass.PRESSURE
+        elif ha_unit == PERCENTAGE and any(
+            part in prop.upper() for part in ("VLHKOST", "HUMIDITY")
+        ):
+            device_class = SensorDeviceClass.HUMIDITY
 
-            if device_class:
-                _LOGGER.debug(
-                    "Using device class from field name pattern for %s: %s",
-                    prop,
-                    device_class,
-                )
+        self._scale = register_scale(entity_config)
 
-        # Determine state class based on device class and data type hints
-        state_class = None
-
-        # Get XML name for type analysis (used in multiple places)
-        xml_name = entity_data.get("attributes", {}).get("name", "") or "unknown"
-
-        # First, check if we have a device class mapping
-        if device_class in STATE_CLASS_MAPPING:
+        # A mapped device class decides; otherwise the register type does.
+        if data_types & {"datetime", "date", "time", "string", "boolean", "bool", "enum"}:
+            device_class = None
+            state_class = None
+        elif device_class in STATE_CLASS_MAPPING:
             state_class = STATE_CLASS_MAPPING[device_class]
+        elif is_numeric_register(
+            raw_attributes.get("internal_name"), entity_config.get("data_type")
+        ):
+            state_class = SensorStateClass.MEASUREMENT
         else:
-            # Use data type hints from XML to determine if this should be numeric
-
-            # Check descriptor information for data type
-            descriptor_data_type = entity_config.get("data_type", "")
-
-            # Look for clear indicators of string types
-            is_clearly_string = (
-                resolved_data_type in ("datetime", "date", "time", "string", "enum")
-                or "STRING" in xml_name.upper()
-                or "TIME" in xml_name.upper()  # Time values like "03:00"
-                or "_s" in xml_name  # String suffix
-                or "Thh:mm" in xml_name  # Time format indicator
-                or descriptor_data_type == "time"  # From descriptor parser
-                or prop
-                in [
-                    "SNAZEV1",
-                    "SNAZEV2",
-                    "DEVICE_NAME",
-                    "LOCATION",
-                ]  # Known string fields
-            )
-
-            # Look for clear indicators of boolean types (should not have state class)
-            is_clearly_boolean = (
-                resolved_data_type in ("bool", "boolean")
-                or "BOOL" in xml_name.upper()
-                or "_BOOL_" in xml_name.upper()
-                or prop in [
-                    "SZAPNUTO",  # Known boolean system status
-                    "ENABLED",
-                    "ACTIVE",
-                    "STATUS",
-                ]  # Known boolean fields
-                or (
-                    # Check if current value is clearly boolean (0/1 only)
-                    entity_data.get("state", "") in ["0", "1", 0, 1]
-                    and xml_name.endswith("_i")  # Integer type but likely boolean
-                    and len(str(entity_data.get("state", ""))) == 1  # Single digit
-                )
-            )
-
-            # Look for clear indicators of numeric types (should have state class)
-            is_clearly_numeric = (
-                resolved_data_type in ("numeric", "real", "float", "int", "integer")
-                or "REAL" in xml_name.upper()
-                or "INT" in xml_name.upper()
-                or "FLOAT" in xml_name.upper()
-                or "_f" in xml_name  # Float suffix
-                or ("_i" in xml_name and not is_clearly_boolean)  # Integer suffix but not boolean
-                or ".1f" in xml_name  # Float format
-                or prop
-                in [
-                    "SVENKU",
-                    "TEMPERATURE",
-                    "TEMP",
-                    "PRESSURE",
-                    "POWER",
-                ]  # Known numeric fields
-            )
-
-            if is_clearly_string or is_clearly_boolean:
-                # Definitely a string or boolean sensor - no state class
-                state_class = None
-                if is_clearly_boolean:
-                    _LOGGER.debug(
-                        "Entity %s identified as boolean, no state class assigned", prop
-                    )
-            elif is_clearly_numeric or device_class is not None:
-                # Likely numeric or has device class - default to measurement
-                state_class = SensorStateClass.MEASUREMENT
-            else:
-                # Unknown type - check current value as fallback, but be more careful
-                current_value = entity_data.get("state", "")
-                if current_value is not None:
-                    try:
-                        numeric_value = float(str(current_value))
-                        # Check if this looks like a boolean disguised as numeric
-                        if str(current_value) in ["0", "1", "0.0", "1.0"] and xml_name.endswith("_i"):
-                            # Likely a boolean value - no state class
-                            state_class = None
-                            _LOGGER.debug(
-                                "Entity %s appears to be boolean (value=%s), no state class assigned",
-                                prop, current_value
-                            )
-                        else:
-                            # Current value is numeric and not boolean - probably should have state class
-                            state_class = SensorStateClass.MEASUREMENT
-                    except (ValueError, TypeError):
-                        # Current value is not numeric - no state class
-                        state_class = None
-
-        # Non-numeric protocol types must not retain inferred numeric metadata.
-        if resolved_data_type in ("datetime", "date", "time", "string", "enum", "bool", "boolean"):
-            ha_unit = device_class = state_class = None
+            state_class = None
 
         # Get entity name using coordinator's language-aware method
         entity_name = coordinator._get_friendly_name(entity_config, prop)
@@ -492,17 +268,6 @@ class XCCSensor(XCCEntity, SensorEntity):
                 friendly_name_en,
             )
 
-        # Special logging for entities that might cause state class issues (DEBUG level)
-        safe_xml_name = locals().get('xml_name', 'undefined')
-        if prop in ["SZAPNUTO"] or (safe_xml_name != 'undefined' and "BOOL" in safe_xml_name.upper()):
-            _LOGGER.debug(
-                "🔍 Boolean entity %s: state_class=%s, xml_name=%s, value=%s",
-                prop,
-                state_class,
-                safe_xml_name,
-                entity_data.get("state", "N/A"),
-            )
-
         return SensorEntityDescription(
             key=entity_id,
             name=entity_name,
@@ -516,6 +281,11 @@ class XCCSensor(XCCEntity, SensorEntity):
         """Return the native value of the sensor."""
         raw_value = self._get_current_value()
         converted_value = self._convert_value_for_ha(raw_value)
+        if self._scale != 1:
+            try:
+                converted_value = float(raw_value) / self._scale
+            except (TypeError, ValueError):
+                pass
 
         # Log value retrieval for debugging (only occasionally to avoid spam)
         import random

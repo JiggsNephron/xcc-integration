@@ -17,9 +17,9 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import XCCDataUpdateCoordinator
-from .entity_helpers import adaptive_band_unit, number_step_for_prop
-from .control_helpers import duration_prop, duration_minutes, duration_value, native_number_step
-from .entity import XCCEntity
+from .entity import XCCEntity, async_add_discovered, is_writable_of_type
+from .control_helpers import duration_prop, duration_minutes, duration_value
+from .entity_helpers import adaptive_band_unit, number_step, register_scale
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,72 +29,31 @@ async def async_setup_entry(
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up XCC number entities from a config entry."""
+    """Set up XCC number entities, now and as later polls bring new pages."""
     coordinator: XCCDataUpdateCoordinator = hass.data[DOMAIN][config_entry.entry_id]
 
-    _LOGGER.debug("🚀 Setting up XCC number platform")
+    def candidates() -> dict[str, dict[str, Any]]:
+        return {
+            entity_id: entity_data
+            for entity_id, entity_data in coordinator.data.get("numbers", {}).items()
+            if is_writable_of_type(coordinator, entity_data, "number")
+        }
 
-    # NEVER wait for first refresh to avoid ConfigEntryNotReady timeout issues
-    # Instead, create entities immediately if data is available, or set up listener for later
+    async_add_discovered(
+        coordinator, config_entry, async_add_entities, candidates, XCCNumber
+    )
 
-    def _create_number_entities():
-        """Create number entities from coordinator data."""
-        if not coordinator.data:
-            _LOGGER.debug("No coordinator data available yet")
-            return []
-
-        numbers_data = coordinator.data.get("numbers", {})
-        _LOGGER.debug("📊 Found %d number entities in coordinator data", len(numbers_data))
-
-        if not numbers_data:
-            _LOGGER.warning("❌ No number data in coordinator - check entity processing")
-            return []
-
-        numbers = []
-        for entity_key, entity_data in numbers_data.items():
-            try:
-                prop = entity_data.get("prop", "").upper()
-                entity_type = coordinator.get_entity_type(prop)
-
-                if entity_type == "number" and coordinator.is_writable(prop):
-                    number = XCCNumber(coordinator, entity_data)
-                    numbers.append(number)
-                    _LOGGER.debug("✅ Number: %s | Range:[%s-%s] | Unit:%s | Value:%s",
-                        number.name, number.native_min_value, number.native_max_value,
-                        number.native_unit_of_measurement or "none", number.native_value)
-                else:
-                    _LOGGER.debug("Skipping %s: type=%s, writable=%s", prop, entity_type, coordinator.is_writable(prop))
-            except Exception as e:
-                _LOGGER.error("❌ Error creating number entity for %s: %s", entity_key, e)
-
-        numbers.extend(
-            XCCDuration(coordinator, key)
-            for key, metadata in coordinator.entities.items()
+    def durations():
+        return {
+            key: metadata for key, metadata in coordinator.entities.items()
             if duration_prop(metadata.get("prop", ""))
             and metadata.get("descriptor_config", {}).get("time_control")
-        )
-        return numbers
+        }
 
-    # Try to create entities immediately
-    numbers = _create_number_entities()
-
-    if numbers:
-        async_add_entities(numbers)
-        _LOGGER.info("✅ Successfully added %d XCC number entities", len(numbers))
-    else:
-        _LOGGER.warning("⚠️  No number entities created yet - will retry when data becomes available")
-
-        # Set up listener for future coordinator updates
-        def _on_coordinator_update():
-            """Handle coordinator data updates."""
-            new_numbers = _create_number_entities()
-            if new_numbers:
-                async_add_entities(new_numbers)
-                _LOGGER.info("✅ Added %d XCC number entities after coordinator update", len(new_numbers))
-
-        # Register the update listener
-        coordinator.async_add_listener(_on_coordinator_update)
-        _LOGGER.debug("📡 Registered listener for future coordinator updates")
+    async_add_discovered(
+        coordinator, config_entry, async_add_entities, durations,
+        lambda coordinator, metadata: XCCDuration(coordinator, metadata["entity_id"]),
+    )
 
 
 class XCCDuration(XCCEntity, NumberEntity):
@@ -186,9 +145,16 @@ class XCCNumber(CoordinatorEntity[XCCDataUpdateCoordinator], NumberEntity):
         # Use full float range when limits are not specified
         self._attr_native_min_value = min_val if min_val is not None else -sys.float_info.max
         self._attr_native_max_value = max_val if max_val is not None else sys.float_info.max
-        self._attr_native_step = number_step_for_prop(
-            self._prop, native_number_step(self._prop, self._entity_config, entity_data.get("attributes", {}))
-        )
+        explicit_step = self._entity_config.get("step")
+        self._scale = register_scale(self._entity_config)
+        if self._scale != 1 and explicit_step is None:
+            # Scaled values step by the digits the controller shows.
+            self._attr_native_step = 10 ** -(self._entity_config.get("digits") or 0)
+        else:
+            self._attr_native_step = number_step(
+                explicit_step,
+                (entity_data.get("attributes") or {}).get("internal_name"),
+            )
 
         # Log when using unlimited range for debugging
         if min_val is None or max_val is None:
@@ -205,10 +171,12 @@ class XCCNumber(CoordinatorEntity[XCCDataUpdateCoordinator], NumberEntity):
             self._attr_native_unit_of_measurement = unit
 
         # Set mode based on step size
-        if self._attr_native_step >= 1 or min_val is None or max_val is None:
-            self._attr_mode = NumberMode.BOX
-        else:
+        # A slider only where the descriptor asked for a fine step; a step
+        # read off the register format keeps the box (ranges are often open).
+        if explicit_step is not None and explicit_step < 1:
             self._attr_mode = NumberMode.SLIDER
+        else:
+            self._attr_mode = NumberMode.BOX
 
         # Device info - use proper device assignment based on entity's page
         device_info = coordinator.get_device_info_for_entity(base_entity_id)
@@ -239,7 +207,7 @@ class XCCNumber(CoordinatorEntity[XCCDataUpdateCoordinator], NumberEntity):
         if entity_data:
             state = entity_data.get("state", "")
             try:
-                value = float(state)
+                value = float(state) / self._scale
                 # Log value updates occasionally to verify regular updates
                 import random
 
@@ -267,7 +235,7 @@ class XCCNumber(CoordinatorEntity[XCCDataUpdateCoordinator], NumberEntity):
                 if entity.get("entity_id") == entity_id:
                     state = entity.get("state", "")
                     try:
-                        value = float(state)
+                        value = float(state) / self._scale
                         _LOGGER.debug(
                             "📊 FALLBACK: Found number value %s = %s in entities list",
                             entity_id,
@@ -277,7 +245,7 @@ class XCCNumber(CoordinatorEntity[XCCDataUpdateCoordinator], NumberEntity):
                     except (ValueError, TypeError):
                         return None
 
-        _LOGGER.warning("No data found for number entity %s in coordinator", entity_id)
+        _LOGGER.debug("No data found for number entity %s in coordinator", entity_id)
         return None
 
     async def async_set_native_value(self, value: float) -> None:
@@ -288,8 +256,8 @@ class XCCNumber(CoordinatorEntity[XCCDataUpdateCoordinator], NumberEntity):
                 _LOGGER.error("❌ Cannot set number %s: value is None", self.name)
                 raise HomeAssistantError("A numeric value is required")
 
-            # Convert float to string for XCC
-            str_value = str(value)
+            # The register holds the value in its own unit (W behind a kW field).
+            str_value = str(value * self._scale)
 
             _LOGGER.debug(
                 "🔢 Setting number %s (%s) to %s", self.name, self._prop, str_value

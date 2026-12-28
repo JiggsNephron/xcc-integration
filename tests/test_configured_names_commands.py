@@ -99,12 +99,19 @@ def test_zone_names_do_not_leak_from_previous_curve_page(reverse):
         assert metadata[key]["prop"] == prop
 
 
-@pytest.mark.parametrize("existing,expected", [(None, False), ("My custom label", False), ("Old generated", True)])
+@pytest.mark.parametrize("existing,expected", [(None, False), ("My custom label", False), ("Old generated", False)])
 def test_registry_custom_names_preserved(existing, expected):
     registry = SimpleNamespace(async_get=Mock(return_value=SimpleNamespace(name=existing)), async_update_entity=Mock())
     entity = SimpleNamespace(hass=None, entity_id="sensor.stable_id",
         _entity_data={"descriptor_config": {"configured_name": True, "legacy_generated_names": ["Old generated"]}})
-    asyncio.run(method("entity.py", "_update_entity_registry_name", er=SimpleNamespace(async_get=lambda _: registry))(entity))
+    from tests.test_circuit_namespacing import _load_module
+    # The migration, not per-entity startup, now owns upgrade policy.
+    tree = ast.parse((ROOT / "__init__.py").read_text(encoding="utf-8"))
+    node = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "async_migrate_entry")
+    namespace = {"HomeAssistant": object, "ConfigEntry": object}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "__init__.py", "exec"), namespace)
+    hass = SimpleNamespace(config_entries=SimpleNamespace(async_update_entry=Mock()))
+    asyncio.run(namespace["async_migrate_entry"](hass, SimpleNamespace(version=1, minor_version=4)))
     assert registry.async_update_entity.called == expected
     if expected:
         registry.async_update_entity.assert_called_once_with("sensor.stable_id", name=None)
@@ -125,7 +132,7 @@ def test_command_outcomes(filename, name, args, outcome):
         command.return_value = outcome
     coordinator = SimpleNamespace(async_set_entity_value=command, async_set_value=command, async_request_refresh=AsyncMock())
     entity = SimpleNamespace(name="Test", _prop="H4", _entity_data={"entity_id": "xcc_h4", "prop": "H4"},
-        _option_to_value={"Enabled": "1"}, _button_value="1", coordinator=coordinator,
+        _option_to_value={"Enabled": "1"}, _button_value="1", _scale=1.0, coordinator=coordinator,
         _attr_is_on=False, async_write_ha_state=Mock())
     call = method(filename, name)(entity, *args)
     if outcome is True:
