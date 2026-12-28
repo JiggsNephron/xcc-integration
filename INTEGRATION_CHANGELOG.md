@@ -1,4 +1,4 @@
-# 2.1.0.post1 — candidate (not released)
+# 2.1.0.post1
 
 - Merge upstream v2.1.0 with the existing fork.
 - Preserve additive clock and duration UIDs, PAGE-* schedule/raw telemetry IDs,
@@ -11,7 +11,7 @@
 - Keep existing raw telemetry when newer descriptors expose controls alongside it.
 - Continue using the old backup-command button only if already registered and
   the descriptor still provides its exact action. Do not expose it on new installs.
-- Local preflight passed; see docs/upgrade-preflight-2.1.0.post1.md. Not yet installed or published.
+- Local preflight passed; see docs/upgrade-preflight-2.1.0.post1.md.
 
 ## Upstream release history
 

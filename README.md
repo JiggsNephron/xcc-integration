@@ -10,13 +10,13 @@ upstream **2.1.0** with the compatibility and Modbus additions below. It is not 
 vendor-supported integration. Credit to the upstream contributors and the
 earlier [xcc-graph project](https://github.com/Pdobry/xcc-graph).
 
-**This branch prepares 2.1.0.post1; it is not yet a published release.**
+**Release series: 2.1.0.post1.**
 The 2.1 base brings controller-menu page selection, descriptor/register-based
 writes, dynamic discovery, session recovery and room-zone support. Many features
 below are now shared with upstream; this fork additionally preserves its earlier
 entity/control identities and optional Modbus support.
 
-**Latest published stable integration release: [v1.16.2.post2](https://github.com/JiggsNephron/xcc-integration/releases/tag/v1.16.2.post2).**
+**Stable integration release: [v2.1.0.post1](https://github.com/JiggsNephron/xcc-integration/releases/tag/v2.1.0.post1).**
 See the [release history](https://github.com/JiggsNephron/xcc-integration/releases)
 and [integration changelog](INTEGRATION_CHANGELOG.md) for exact changes.
 

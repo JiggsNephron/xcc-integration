@@ -1,7 +1,7 @@
 # 2.1.0.post1 compatibility preflight
 
-Local preflight completed on 28 December 2026. This is a candidate, not an
-installed or published release.
+Release preflight completed on 28 December 2026. These are pre-deployment
+test results, not a record of installation on an individual Home Assistant.
 
 - Upstream base: v2.1.0, not unreleased main.
 - Full suite: 770 passed using the real HA 2026.10.4 test core.
